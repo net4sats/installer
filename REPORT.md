@@ -781,7 +781,7 @@ test-piped-descriptor.sh                     rc=0  ok=6   FAIL=0
 test-portal-feature-guard.sh                 rc=0  ok=10  FAIL=0
 test-portal-skin-contract.sh                 rc=0  ok=9   FAIL=0
 test-posix-invocation.sh                     rc=0  ok=8   FAIL=0
-test-release-bundle.sh                       rc=0  ok=24  FAIL=0
+test-release-bundle.sh                       rc=0  ok=25  FAIL=0
 ```
 
 ## 6. De-brand default still byte-identical

@@ -276,10 +276,17 @@ EOF
 if [ -n "$FOREIGN" ]; then
     bad "bundle ships file(s) with no counterpart in the tree:${FOREIGN} — not a product of this tree"
 fi
-if [ -z "$STALE" ]; then
-    ok "every bundled file is byte-identical to the tree's (no stale release copy)"
-else
+if [ -n "$STALE" ]; then
     bad "bundled file(s) differ from the tree:${STALE} — STALE RELEASE"
+elif [ -n "$FOREIGN" ]; then
+    # The universal claim below is only true when the bundle is EXACTLY the tree
+    # plus the root manifest. Printing it while foreign files are present was a
+    # false green in an earlier form of this gate (cold review reproduced it with
+    # four kinds of stale extra), so it is suppressed here rather than left to
+    # read as if it covered files this loop skipped.
+    :
+else
+    ok "every bundled file is byte-identical to the tree's (no stale release copy)"
 fi
 
 # ── B. RUN: the bundle, from inside the bundle, with no network ─────────────
@@ -408,6 +415,16 @@ if [ "${WB_NO_RECURSE:-0}" != "1" ] && [ -d "$BUNDLE" ]; then
         ok "control: the identity check REJECTS a bundle-only file the tree does not have"
     else
         bad "control: a foreign-file bundle was rejected, but not by the identity assertion: $(grep 'FAIL' "${_ecopy}.log" | head -1)"
+    fi
+    # …and it must not ALSO print the universal claim. The first version of the
+    # fix emitted the foreign-file failure and then "every bundled file is
+    # byte-identical" in the same run, which reads as a pass over the very file
+    # it just rejected. Asserted in the opposite direction: the claim's absence
+    # is the property, so a run that prints it fails here.
+    if grep -q 'every bundled file is byte-identical' "${_ecopy}.log"; then
+        bad "control: a bundle with a foreign file still printed 'every bundled file is byte-identical' — the claim covers files the loop skipped"
+    else
+        ok "control: the universal byte-identity claim is suppressed when a foreign file is present"
     fi
     rm -rf "$_ecopy" "${_ecopy}.log"
 fi

@@ -416,8 +416,11 @@ records two more defects found and fixed in the **same** build path on 2026-12-1
 
 The repo declares macOS a supported dev host (`tests/shell/test-macos-shasum.sh`
 exists precisely because `install.sh` needed a portable digest ladder). The build
-script did not follow that rule. Measured by reading the script as it stood on
-`main` at `9b9defe`:
+script did not follow that rule. Measured by reading the script at the commit that
+introduced it, `f8fe4cf`. (An earlier draft of this section cited `main` at
+`9b9defe`; that commit does not carry the builder at all — `git show
+9b9defe:scripts/build-release-bundle.sh` exits 128. The construct was real, but
+the attribution was wrong, and cold review caught it.)
 
 | Construct | Linux | macOS |
 |---|---|---|
@@ -502,8 +505,14 @@ the test harness. It now rebuilds unconditionally.
 
 ### 9.6 Observed results, this pass
 
-`build-release-bundle.sh` → rc=0; `local-gates.sh` → 13/13 rc=0
-(`test-release-bundle.sh` 20 ok / 0 FAIL); `shellcheck --severity=error` → rc=0.
+`build-release-bundle.sh` → rc=0; `local-gates.sh` → build + 12 gates, all rc=0
+(`test-release-bundle.sh` 24 ok / 0 FAIL as of the 2026-12-11 run-1545 pass);
+`shellcheck --severity=error` → rc=0.
+
+(The counts in an earlier draft — "13/13", "20 ok" — were ambiguous and stale. The
+runner prints one line per build plus one per test script: 13 lines, 12 of them
+test scripts. `test-release-bundle.sh` was 20 assertions when §9 was first written,
+22 after the identity hardening, 24 after the per-step `stage_tree()` fix.)
 
 ### 9.7 What this still does NOT do
 
