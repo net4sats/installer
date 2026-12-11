@@ -803,3 +803,192 @@ The 22-assertion de-brand passthrough gate is green. Unbranded behaviour is unch
 - **PR #20 is OPEN.** Nothing pushed to `main`.
 - The card's headline premise ("repo does not exist — 404") remains wrong; the repo has
   existed since 2026-10-16. Third dispatch against it.
+
+---
+
+# 2026-12-11 — run 1545, part 2: the cold review's three findings, closed
+
+**Head at the time of writing:** `3e5cadb` (pushed, observed), PR #20.
+
+A cold cross-family review of `30a1013` (independent model family, its own scratch
+copies, no write access to the worktree — full text in
+`cache/scratch/review/REVIEW-KIMI.md`) returned **REQUEST CHANGES** with three findings.
+All three were real. What follows is what each one was and what closed it.
+
+## Finding 1 [MAJOR] — the universal byte-identity claim was false
+
+The reviewer added four different bundle-only files (a brand asset, `LICENSE.old`,
+`vendor/old-launcher.sh`, an arbitrary `.txt`), regenerated a valid `SHA256SUMS` each
+time, and got rc=0 with `every bundled file is byte-identical` printed.
+
+The exemption had already been narrowed in this run (`5eac679`): only the root
+`SHA256SUMS` is exempt, any other bundle file with no tree counterpart now fails. But
+reproducing the reviewer's fixture showed a **second, independent** defect was left:
+
+```
+FAIL - bundle ships file(s) with no counterpart in the tree: LICENSE.old brand/assets/stale.png …
+ok   - every bundled file is byte-identical to the tree's (no stale release copy)
+RESULT: FAIL — 1 assertion(s) failed
+```
+
+The run both rejected the file and claimed every file was identical. The claim was true
+of the files the loop compared and silent about the one it had skipped — a reader has to
+notice the FAIL above it and know which files the `ok` covers.
+
+Closed in `3e5cadb`: the claim is emitted only when the bundle is exactly the tree plus
+the root manifest. A new control pins its **absence** — a foreign-file bundle that still
+prints the claim fails:
+
+```
+RED (suppression neutered: `elif [ -n "$FOREIGN" ]` -> `elif false`)
+  FAIL - control: a bundle with a foreign file still printed 'every bundled file is
+         byte-identical' — the claim covers files the loop skipped
+GREEN (real code)                                     rc=0  ok=25  FAIL=0
+```
+
+## Finding 2 [MINOR] — the newline control tested source text, not behaviour
+
+This one was already closed by `5eac679` before the review landed: the control now runs
+the **real builder** against a freshly staged scratch tree per step, and the backslash
+step has its own tree rather than inheriting the newline poison. The reviewer's exact
+critique — "inert detector code keeps every grep assertion green" — is what motivated
+that change; it was reproduced as RED and then fixed. Cross-checked in this pass by
+deleting the backslash clause and re-running (§2 above).
+
+## Finding 3 [MINOR] — two documentation errors
+
+Both real, both fixed in `3e5cadb`:
+
+- `docs/VALIDATION.md` §9.1 cited `main` at `9b9defe` as the tree carrying the
+  non-portable builder. `git show 9b9defe:scripts/build-release-bundle.sh` exits **128**
+  — the file is not in that commit. It arrived in `f8fe4cf`. The defect was real; the
+  attribution was not. §9.1 now cites `f8fe4cf` and says so.
+- §9.6 recorded `13/13` and `20 ok / 0 FAIL`. Ambiguous (13 lines = 1 build + 12 tests)
+  and stale (the gate is now 25 assertions). Both corrected with the arithmetic shown.
+
+## What the review verified independently (not taken on trust)
+
+- Fallback ladder: builds with `sha256sum` absent, and with only `openssl`, both rc=0 and
+  produced manifests that verified under an independent `sha256sum -c`. No digest tool →
+  rc=1, loud.
+- `cd dist && sha256sum -c SHA256SUMS` → 0, all entries OK, every path relative.
+- `local-gates.sh` deletes a pre-existing `dist/` and an injected failing test propagates
+  to a non-zero runner exit.
+- De-brand: `install.sh`, launcher, pin and brand blobs identical between base and HEAD;
+  22-assertion gate green; explicit `--brand none --print-command` probe preserved argv.
+
+## Still not verified by anyone
+
+- **No macOS host.** Fallback branches exercised on Linux with restricted PATHs; Apple
+  grep/regex source inspected for the `\s` pattern. That is not a Mac run.
+- **No router, no deploy, no payment.** Out of scope for this card as written, and the
+  router read-back remains blocked upstream (§6 of the prior section).
+- **No release cut.** v0.1.1's assets are still stale.
+
+## Gate state at `3e5cadb`
+
+```
+build-release-bundle.sh       rc=0
+test-release-bundle.sh        rc=0  ok=25  FAIL=0
+… all 12 test scripts         rc=0
+shellcheck --severity=error   rc=0
+CI shell-gates (push + PR)    SUCCESS, both runs on this head
+```
+
+---
+
+# 2026-12-11 — run 1545, part 3: a second cold review found the same class again
+
+**Head:** `c3265f6` (pushed, observed), PR #20. CI `shell-gates` SUCCESS on the push
+and the pull_request run; mergeable, mergeStateStatus CLEAN.
+
+A **second, independent** cold review (`worker-reviewer-glm`, a different model family
+from the first reviewer, its own scratch tree, no write access) ran the full mutation
+matrix. It confirmed the three earlier findings were genuinely closed — then found a
+**fourth instance of the same defect class**, plus two smaller ones. All were real.
+
+## Finding 4 [MAJOR] — the completeness control never ran the completeness check
+
+This is the sharpest finding of the three rounds, because it is the control that
+replaced an earlier control which failed for the same reason.
+
+Measured by the reviewer, and reproduced here:
+
+```
+bundle whose SHA256SUMS omits pins.tsv (a real shipped file)
+  + real gate                                 -> FAIL - SHA256SUMS omits: pins.tsv
+  + gate with `if ! manifest_lists` -> `if false`
+                                              -> RESULT: PASS — the published
+                                                 bundle runs from its own
+                                                 directory, branded, and verifies
+```
+
+No control in the gate noticed. The old control built its own two-line manifest and
+checked it with its own `grep " $f\$"` loop — it exercised a copy of the logic, never
+the assertion, so it could not observe that assertion dying.
+
+Fixed the same way the identity control already worked: re-invoke the whole gate on a
+bundle with a deliberately omitted entry. RED at the neutered gate:
+
+```
+FAIL - control: the gate PASSED a bundle whose SHA256SUMS omits a shipped file —
+       the completeness assertion is dead or vacuous
+```
+
+## Finding 5 [MINOR] — the bundle's entry point was not executable
+
+`install.sh` was shipped `0644` while README documents `./install.sh <IP> <PW>
+<LN-ADDRESS>`. A customer who unpacks the release and runs it that way gets
+*permission denied*. `sh ./install.sh` and `curl | sh` both work, which is precisely
+why nothing caught it. Builder now installs `0755`; an assertion pins it, RED observed
+by reverting to `0644`:
+
+```
+FAIL - bundle's install.sh is NOT executable — './install.sh' from README would
+       fail with permission denied
+```
+
+## Finding 6 [MINOR] — §9.3 described assertions the gate no longer has
+
+`docs/VALIDATION.md` §9.3 still listed the two source-text assertions removed by
+`5eac679`, crediting the gate with checks it does not carry. Rewritten to describe the
+behavioural controls and to record that both text-based forms were falsified.
+
+## The pattern, stated plainly
+
+Three rounds, four defects, one cause: **a control that re-implements or greps the
+detector instead of executing it can certify dead code.** Each instance passed a gate
+that printed green while the guarded property was absent:
+
+| Round | Control | Passed with | What was actually broken |
+|---|---|---|---|
+| 1 | backslash refusal | detector deleted | shared poisoned tree + message matched both poisons |
+| 2 | byte-identity claim | foreign files skipped | universal claim covered only compared files |
+| 3 | manifest completeness | `manifest_lists` neutered | control re-implemented the check inline |
+| 3 | exec bit | — (no assertion existed) | documented `./install.sh` failed |
+
+Every one is now a control that invokes the real code path and asserts the message
+names the specific poison.
+
+## Gate state at `c3265f6`
+
+```
+build-release-bundle.sh       rc=0
+test-release-bundle.sh        rc=0  ok=26  FAIL=0
+… all 12 test scripts         rc=0
+shellcheck --severity=error   rc=0
+CI shell-gates (push + PR)    SUCCESS, both runs on this head
+```
+
+De-brand unchanged: `install.sh` hashes `ab869c39…`, identical to `origin/main`; the
+22-assertion passthrough gate is green.
+
+## Honest limits, again
+
+- **No macOS host, no router, no payment, no release cut.** Unchanged.
+- The reviewer could not reach a final write-up in one pass: the provider (z.ai/GLM)
+  returned HTTP 503 "all providers exhausted" after ~52 minutes of tool work. The
+  mutations above were extracted from its transcript; I re-ran the decisive ones
+  myself to confirm them rather than take its word. Say so if this matters for the
+  PR record: the review is *evidenced by reproduced measurement*, not by a signed
+  report.
