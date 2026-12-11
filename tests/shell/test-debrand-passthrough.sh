@@ -170,6 +170,46 @@ else
     ok "the forwarded argv carries no --brand token"
 fi
 
+# THE EXEC PATH — the assertion above inspects `--print-command`, which is a SEPARATE
+# rendering of the command, not the line that actually launches upstream. A mutation
+# that appends `--brand "$BRAND"` to the REAL exec line passes every assertion above
+# (measured: gate rc=0) and then hands upstream `... <ip> <pw> <lnaddr> --brand <id>`
+# at run time. Upstream's loop ends in `*) POSITIONAL+=("$1")`, so `--brand` becomes a
+# positional and the brand id lands one slot past the Lightning address — a silently
+# wrong argument vector on the one path that matters. So the exec lines are asserted
+# directly: the two `eval "exec bash ..."` invocations must forward exactly `$ARGS`.
+EXEC_LINES="$(grep -nE '^[^#]*eval "exec bash' "$WRAPPER" || true)"
+if [ -z "$EXEC_LINES" ]; then
+    bad "could not find the exec line(s) in install.sh — the run path is unasserted"
+else
+    N_EXEC=0; EXEC_BAD=0
+    while IFS= read -r line; do N_EXEC=$((N_EXEC + 1)); done <<EOF
+$EXEC_LINES
+EOF
+    while IFS= read -r line; do
+        # strip the line number, then require the invocation to end in `$ARGS` with
+        # nothing after it (a trailing redirection or `|| handler` is fine).
+        body="${line#*:}"
+        case "$body" in
+            *'"$ARGS"'|*'$ARGS"') ;;
+            *) EXEC_BAD=$((EXEC_BAD + 1))
+               bad "the exec path forwards more than \$ARGS (brand would reach the launcher): $body" ;;
+        esac
+    done <<EOF
+$EXEC_LINES
+EOF
+    if [ "$EXEC_BAD" -eq 0 ]; then
+        ok "both exec paths forward exactly \$ARGS ($N_EXEC invocation(s), no brand token)"
+    fi
+    # The exec path must also carry the environment assignment, because that is how
+    # the brand reaches upstream without touching argv.
+    if printf '%s' "$EXEC_LINES" | grep -q 'TOLLGATE_BRAND='; then
+        ok "the branded exec path passes the brand in the ENVIRONMENT, not in argv"
+    else
+        bad "the branded exec path does not set TOLLGATE_BRAND — the brand would be lost at launch"
+    fi
+fi
+
 # ── brand resolution is live (a control for the equality above) ─────────────
 read_mode() { bash "$WRAPPER" --print-brand-mode "$@" 2>/dev/null || true; }
 SHIPPED_BRAND="$(tr -d '\n\r' < "${TREE}/brand/active")"

@@ -1,15 +1,24 @@
 name: gates
 
-# The two gates that protect the properties this repository exists to have:
-#   1. the no-brand path stays byte-identical to upstream and forwards argv verbatim
-#   2. the GPL-3.0 obligations (verbatim licence, intact upstream copyright,
-#      visible attribution) are intact
+# Every gate in tests/shell/ runs here. The list is NOT hardcoded: an earlier
+# revision wired only 4 of 12 gates into CI, so eight — including
+# test-macos-shasum.sh, the one the "installs on a clean macOS" criterion rests on —
+# could regress while the badge stayed green. A gate that does not run in CI is a
+# gate nobody trusts, so the runner iterates the directory and fails if the count
+# of executed gates does not match the count of files on disk.
 #
-# Both are pure shell + coreutils: no Go toolchain, no network, no router, and no
-# full git history (the de-brand test hashes the vendored launcher, it does not
-# re-fetch the pin). The pin re-verification and the composition live in
-# scripts/build-pinned-upstream.sh, which needs git+go+network and is therefore
-# not run on every push — run it deliberately when the pin or vendor/ changes.
+# Two gates need an input this workflow supplies explicitly:
+#   * test-posix-invocation.sh fetches the piped launcher; N4S_REPO_URL points it at
+#     the checkout under test (file://) instead of github.com/net4sats/installer/main,
+#     which is what makes it hermetic AND makes it test the tree CI is actually
+#     checking rather than whatever main happens to serve.
+#   * test-documented-urls-resolve.sh asks the network whether the URLs the README
+#     advertises really resolve. It is the only network-dependent gate; that is its
+#     whole point, and it runs last so a network blip cannot mask a code failure.
+#
+# No Go toolchain and no router are needed. The pin re-verification and the
+# composition live in scripts/build-pinned-upstream.sh, which needs git+go+network and
+# is therefore run deliberately when the pin or vendor/ changes, not on every push.
 
 on:
   push:
@@ -32,16 +41,15 @@ jobs:
       - name: licence attribution (GPL-3.0 obligations)
         run: bash tests/shell/test-licence-attribution.sh "$GITHUB_WORKSPACE"
 
-      - name: piped descriptor location is truthful (hermetic, no network)
-        run: bash tests/shell/test-piped-descriptor.sh
-
-      - name: shellcheck (advisory on style, fatal on error)
+      - name: the release bundle is buildable and runs from its own directory
         run: |
-          if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck --severity=error install.sh scripts/*.sh tests/shell/*.sh
-          else
-            echo "shellcheck not present; skipping"
-          fi
+          set -eu
+          # Build the artifact a customer downloads, then assert it against the
+          # same properties the tree gates assert. Without this the published
+          # assets can regress while every tree gate stays green — which is
+          # exactly how v0.1.1 shipped an install.sh that could not start.
+          bash scripts/build-release-bundle.sh
+          bash tests/shell/test-release-bundle.sh
 
       - name: the vendored launcher is the pinned bytes
         run: |
@@ -51,3 +59,48 @@ jobs:
           echo "pin:      $want"
           echo "vendored: $got"
           [ "$want" = "$got" ] || { echo "::error::vendored launcher does not match its pin"; exit 1; }
+
+      # EVERY other gate, by directory, not by name. The count check below is what
+      # stops a new test from being added to tests/shell/ and silently never run.
+      - name: all shell gates (macOS digest fallback, piped shapes, portal, landing)
+        env:
+          N4S_REPO_URL: file://${{ github.workspace }}
+        run: |
+          set -uo pipefail
+          # These four run in their own steps (three above, the network one below).
+          already='test-debrand-passthrough.sh test-licence-attribution.sh test-release-bundle.sh test-documented-urls-resolve.sh'
+          total=0; ran=0; failed=0
+          for t in tests/shell/test-*.sh; do
+            total=$((total + 1))
+            case " $already " in *" $(basename "$t") "*) continue ;; esac
+            ran=$((ran + 1))
+            log="$(mktemp)"
+            if bash "$t" >"$log" 2>&1; then
+              printf '%-40s PASS  %s ok\n' "$(basename "$t")" "$(grep -c '^ok' "$log" || true)"
+            else
+              printf '%-40s FAIL (rc=%s)\n' "$(basename "$t")" "$?" >&2
+              sed 's/^/    /' "$log" >&2
+              failed=$((failed + 1))
+            fi
+          done
+          echo
+          echo "gates on disk: $total   executed in this step: $ran   failed: $failed"
+          expected=$((total - 4))
+          if [ "$ran" -ne "$expected" ]; then
+            echo "::error::this step ran $ran gates but $expected were expected — the wiring has drifted"
+            exit 1
+          fi
+          [ "$failed" -eq 0 ] || exit 1
+
+      - name: shellcheck (advisory on style, fatal on error)
+        run: |
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck --severity=error install.sh scripts/*.sh tests/shell/*.sh
+          else
+            echo "shellcheck not present; skipping"
+          fi
+
+      # Network gate, deliberately last: a reachability failure must not be able to
+      # hide a code failure above it, and it must not be able to look like one.
+      - name: every URL the docs advertise actually resolves
+        run: bash tests/shell/test-documented-urls-resolve.sh

@@ -7,7 +7,26 @@
 set -u
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
-rc_all=0
+# The release-bundle gate asserts a BUILT artifact, not the tree, so the bundle
+# has to exist first. Build it here as well as in CI so a local run and CI run the
+# same thing; a gate that silently skips locally is a gate nobody trusts.
+#
+# Rebuild UNCONDITIONALLY rather than reusing an existing dist/. Reusing it was a
+# real hole: dist/ is gitignored, so one left over from an older commit survives
+# `git checkout`, and the gate would then validate an artifact the current tree
+# never produced. The build script refuses to merge into an existing tree, so the
+# old one is removed first — a bundle is a pure function of the tree and must be
+# rebuilt from it, always.
+RC_BUILD=0
+if [ -e dist ]; then
+    rm -rf dist || RC_BUILD=1
+fi
+if [ "$RC_BUILD" -eq 0 ]; then
+    bash scripts/build-release-bundle.sh >/dev/null 2>&1 || RC_BUILD=1
+fi
+printf '%-42s rc=%-2s\n' "build-release-bundle.sh" "$RC_BUILD"
+
+rc_all=$RC_BUILD
 for t in tests/shell/test-*.sh; do
     log="$(mktemp)"
     bash "$t" > "$log" 2>&1

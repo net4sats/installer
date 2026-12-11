@@ -99,6 +99,8 @@ vendor/upstream-install-and-test.sh   upstream's launcher, pinned
 scripts/upstream-launcher.sha256      its recorded sha256 (verified every run)
 pins.tsv                         every pinned upstream ref + commit (DATA)
 scripts/build-pinned-upstream.sh compose + verify + build the pinned upstream
+scripts/build-release-bundle.sh  assemble the PUBLISHED artifact (dist/)
+scripts/readback-router-branding.sh  read the four names back FROM a router
 brand/active                     which descriptor is the default (DATA)
 brand/<id>.json + brand/assets/  the brand input set
 tests/shell/                     the gates (no network, no router, no Go)
@@ -110,9 +112,78 @@ docs/                            PINS, BRAND, VALIDATION, ARCHITECTURE
 Nothing here needs a router, a network, or a compiler:
 
 ```sh
+bash scripts/local-gates.sh                     # build the bundle, then run EVERY gate
+```
+
+or one at a time:
+
+```sh
 bash tests/shell/test-debrand-passthrough.sh    # no-brand path stays byte-identical
+bash tests/shell/test-macos-shasum.sh           # the digest ladder works without sha256sum
+bash tests/shell/test-posix-invocation.sh       # the documented one-liner under sh/bash/dash
+bash tests/shell/test-release-bundle.sh         # the PUBLISHED bundle runs, branded
+bash tests/shell/test-router-readback.sh        # the read-back FAILS on an unbranded router
 bash tests/shell/test-licence-attribution.sh    # GPL-3.0 obligations are enforced
 ```
+
+### The one check no other gate can make
+
+Every gate above tests a *repository artifact*. None of them can tell whether a deploy
+actually branded the router, because the brand is read-or-default — an under-branded
+router installs, boots and takes payments like a correct one. That read-back is the
+card's load-bearing criterion, and it is a tool you run at a router:
+
+```sh
+scripts/readback-router-branding.sh --ssh 192.168.8.1     # read-only; writes nothing
+```
+
+It asserts `tollgate.brand`, the hostname, the captive SSID and the NDS `gatewayname`
+against the brand token, and that ONE device code names all of them. It exits non-zero
+and names the specific name that disagrees. `--from-fixture <dir>` runs the same
+assertions without a router, which is how the gate falsifies it.
+
+CI runs all of them. The workflow iterates `tests/shell/test-*.sh` and asserts how many
+it executed, because eight of the twelve gates were, at one point, not wired into CI at
+all — including the macOS one. A gate that does not run is a gate nobody trusts.
+
+Every gate in this repository has been falsified at least once: each negative control
+is a mutation that makes it go RED, and each such claim in
+[docs/VALIDATION.md](docs/VALIDATION.md) names the mutation that was applied. A control
+that only re-implements the detector, or greps source text instead of running the code,
+can certify dead code — that has happened four times here, and once a test wrote its
+poison filenames into the tracked tree through a symlink while reporting PASS.
+
+### The release bundle is a build result, and it is gated
+
+The repository tree is not what a customer downloads. `dist/` is assembled from the
+tree by:
+
+```sh
+bash scripts/build-release-bundle.sh            # writes dist/, refuses stale merges
+```
+
+and asserted by `tests/shell/test-release-bundle.sh`, which runs **from inside the
+built bundle** and requires that `sh ./install.sh` resolves the shipped brand, that
+the launcher it executes is the pinned bytes, that `SHA256SUMS` covers every shipped
+file and verifies, and that **every** bundled file — not just `install.sh` — is
+byte-identical to the tree's. Every negative control in that gate is asserted in both
+directions, because each of them has previously been wrong in one direction or the
+other.
+
+That gate exists because v0.1.1's published assets did none of it: they shipped a
+flat `upstream-launcher.sh` where `install.sh` resolves
+`vendor/upstream-install-and-test.sh`, carried no `brand/active`, and so a customer
+who unpacked the release and ran `sh ./install.sh` got a hard error — or, with the
+path patched by hand, an install that silently came out **de-branded**. Every tree
+gate stayed green throughout, because the tree has `vendor/` and `brand/`. See
+[docs/VALIDATION.md](docs/VALIDATION.md) §7.
+
+The build script and its gate are POSIX-shell + coreutils only, and **macOS is a
+supported dev host**: there is no `sha256sum` and no `sort -z` there, so hashing goes
+through the same `sha256sum` → `shasum` → `openssl` ladder `install.sh` already uses,
+and the manifest is written in `LC_ALL=C`-sorted order by an explicit loop rather
+than a NUL-sorting pipeline. The portability change is recorded in
+[docs/VALIDATION.md](docs/VALIDATION.md) §9.
 
 Rebuilding the pinned upstream — fetches the pins cold, re-checks that they are
 mutually independent, composes them, asserts the composed tree still carries every
