@@ -284,12 +284,14 @@ on the only copy anyone downloads, silently.
   whole, writes `SHA256SUMS` last over every shipped file, refuses to merge into an
   existing tree, and self-checks that the result runs and resolves the brand.
 - `tests/shell/test-release-bundle.sh` is the gate. It runs **from inside the built
-  bundle** and asserts layout, run, integrity and identity, with two negative
-  controls so a scan that cannot fail is not mistaken for a pass.
+  bundle** and asserts layout, run, integrity and identity, with negative controls
+  so a scan that cannot fail is not mistaken for a pass. (Superseded in part by
+  §9: the identity assertion originally covered only `install.sh`, and the
+  newline control was written twice before it was correct.)
 - `.github/workflows/gates.yml` builds the bundle and runs the gate on every push,
   so a published asset that regresses cannot do so behind a green tree.
 - `dist/` is gitignored: it is a build result. The tree stays the source of truth,
-  and the identity assertion (bundle `install.sh` byte-identical to the tree's) is
+  and the identity assertion (every bundled file byte-identical to the tree's) is
   what makes a stale release impossible rather than merely unlikely.
 
 ### Observed results
@@ -401,3 +403,109 @@ item)" (§0.1) and it remains the single blocker between this shell and a brande
 router. It is an upstream work package, not a defect in this repository, and this
 repository must not paper over it with a local bypass.
 
+
+---
+
+## 9. Re-measured 2026-12-11 — the bundle was still unbuildable on macOS, and
+##    the newline guard blocked the build on Linux
+
+§7 records the release-bundle defect and the gate that closes it. This section
+records two more defects found and fixed in the **same** build path on 2026-12-11.
+
+### 9.1 `scripts/build-release-bundle.sh` could not run on macOS
+
+The repo declares macOS a supported dev host (`tests/shell/test-macos-shasum.sh`
+exists precisely because `install.sh` needed a portable digest ladder). The build
+script did not follow that rule. Measured by reading the script as it stood on
+`main` at `9b9defe`:
+
+| Construct | Linux | macOS |
+|---|---|---|
+| `sha256sum <file>` | present | **absent** (coreutils not installed by default) |
+| `sha256sum -c SHA256SUMS` | present | **absent** |
+| `find -print0 \| sort -z \| xargs -0` | present | **`sort` has no `-z`** |
+
+So the build step that produces the published artifact — and the CI step that runs
+it — could only succeed on Linux, on a repository that advertises macOS support. A
+Mac developer could not build the release they were asked to test.
+
+**Fixed** by using the same ladder `install.sh` already uses, in the same order:
+`sha256sum` → `shasum -a 256` → `openssl dgst -sha256` for both hashing and
+verification, and an explicit `while read` loop over `LC_ALL=C sort` output for the
+manifest instead of the NUL pipeline. A host with none of the three tools now fails
+loudly instead of emitting an empty digest.
+
+### 9.2 The newline guard was written twice, and both forms were wrong
+
+The manifest is one entry per line, so a shipped filename containing a newline would
+mis-encode it. Two successive guards were added to reject that, and **both were
+measured wrong** with a probe tree (a clean directory and one containing
+`gam\nma`):
+
+| Form | Clean tree | Poisoned tree | Verdict |
+|---|---|---|---|
+| `case "$_files" in *"<newline>"*)` | **fires** | fires | **wrong** — `$_files` is the newline-**separated** list, so the pattern matches the separators. It blocked *every* build. |
+| `find` line count vs newline-entry count | clean | clean | **wrong** — a name with a newline adds a line, but so does the following file's entry. Counts stay equal. Never fires. |
+
+The first form is the one that mattered in practice: on this host it turned a
+correct tree into
+
+```
+ERROR: a shipped path contains a newline — cannot be represented in SHA256SUMS
+build rc=1
+```
+
+**Fixed** by asking `find` for the poisoned name directly —
+`find . -type f -name "*${NL}*" -print -quit` — which was measured `clean` on the
+clean tree and `CAUGHT` on the poisoned one.
+
+### 9.3 The gate now asserts the guard in both directions, and against the script
+
+A control that only ever passes is not evidence, and a control that re-implements
+the thing it guards can drift away from it. `tests/shell/test-release-bundle.sh`
+therefore asserts, with four assertions rather than one:
+
+1. the guard does **not** fire on a clean tree (a false positive blocks real builds);
+2. the guard **does** fire on a filename containing a newline;
+3. the build script still contains that same `find … -name "*${NL}*"` detector;
+4. the superseded blanket `case` pattern has **not** come back.
+
+(3) and (4) were falsified before being trusted: mutating the script back to the
+`case` form makes them report
+
+```
+FAIL - the build script's newline detector has drifted from the one this gate asserts
+FAIL - the build script re-introduced the blanket case-pattern guard — it fires on EVERY bundle
+```
+
+and restoring the fix makes them pass again.
+
+### 9.4 The identity assertion covered only `install.sh`
+
+§7's gate compared the bundle's `install.sh` to the tree's and called the bundle
+"not stale". It did not compare `vendor/upstream-install-and-test.sh` or
+`scripts/upstream-launcher.sha256`. A bundle could therefore ship an **older
+vendored launcher together with the older pin that matches it** and pass: the two
+files would agree with each other and with nothing else. Since the launcher is the
+only thing that executes, that is the file where staleness is most dangerous.
+
+**Fixed**: the gate now hashes every file the bundle ships and requires each to be
+byte-identical to the tree at the same relative path (`SHA256SUMS`, which exists
+only in the bundle, is exempt).
+
+### 9.5 `scripts/local-gates.sh` reused a stale `dist/`
+
+It skipped the build entirely when `dist/` existed. `dist/` is gitignored, so one
+built at an older commit survives `git checkout`, and the gate would then validate
+an artifact the current tree never produced — the §7 defect, reintroduced through
+the test harness. It now rebuilds unconditionally.
+
+### 9.6 Observed results, this pass
+
+`build-release-bundle.sh` → rc=0; `local-gates.sh` → 13/13 rc=0
+(`test-release-bundle.sh` 20 ok / 0 FAIL); `shellcheck --severity=error` → rc=0.
+
+### 9.7 What this still does NOT do
+
+No release was cut (§7 stands). No router was touched. The router read-back is still
+blocked by §8, which is an upstream work package.

@@ -30,6 +30,14 @@
 #    shell must carry its brand, exactly as the tree does. `--brand none` remains
 #    available at run time for anyone who wants upstream's naming.
 #
+#  PORTABILITY
+#
+#    macOS is a supported dev host for this repo (see tests/shell/test-macos-shasum.sh),
+#    and it has no coreutils `sha256sum` and no `sort -z`. So this script does not
+#    use either: hashing goes through the same sha256sum -> shasum -> openssl
+#    ladder as install.sh, and the manifest is built in a deterministic file order
+#    without a NUL-sorting pipeline.
+#
 #  usage: scripts/build-release-bundle.sh [outdir]
 #  default outdir: dist/
 #  exit 0 = built and verified
@@ -41,6 +49,52 @@ OUT="${1:-${REPO_ROOT}/dist}"
 
 die() { printf 'ERROR: %s\n' "$1" >&2; exit 1; }
 say() { printf '%s\n' "$1"; }
+
+# --- portability: sha256 on a host that may be Linux or macOS ---------------
+# Order is deliberate and matches install.sh: sha256sum (Linux), shasum (macOS),
+# openssl (last resort). Failing loudly beats emitting an empty digest that would
+# then compare unequal for a reason nobody can see.
+_sha256() { # _sha256 <file> -> hex digest on stdout
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$1" | awk '{print $NF}'
+    else
+        return 1
+    fi
+}
+
+_hash_entry() { # _hash_entry <file> -> "<digest>  <file>", sha256sum's own format
+    local d
+    d="$(_sha256 "$1")" || return 1
+    printf '%s  %s\n' "$d" "$1"
+}
+
+_sha256_check() { # _sha256_check <manifest> — verify in place, in the cwd
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum -c "$1" >/dev/null 2>&1
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 -c "$1" >/dev/null 2>&1
+    else
+        # No checker: verify field-by-field so the result is still real.
+        local line want got f rc=0
+        while IFS= read -r line; do
+            case "$line" in ''|'#'*) continue ;; esac
+            want="${line%%  *}"
+            f="${line#*  }"
+            got="$(_sha256 "$f")" || { rc=1; continue; }
+            [ "$got" = "$want" ] || rc=1
+        done < "$1"
+        return $rc
+    fi
+}
+
+command -v sha256sum >/dev/null 2>&1 \
+    || command -v shasum >/dev/null 2>&1 \
+    || command -v openssl >/dev/null 2>&1 \
+    || die "no sha256 tool on PATH (need sha256sum, shasum or openssl)"
 
 cd "$REPO_ROOT"
 
@@ -61,7 +115,8 @@ done
 # The pin record and the vendored launcher must already agree, or the bundle
 # would ship bytes its own verifier rejects at run time.
 WANT="$(awk '/^sha256/ {print $2; exit}' scripts/upstream-launcher.sha256)"
-GOT="$(sha256sum vendor/upstream-install-and-test.sh | awk '{print $1}')"
+GOT="$(_sha256 vendor/upstream-install-and-test.sh)" \
+    || die "could not hash the vendored launcher"
 [ -n "$WANT" ] || die "scripts/upstream-launcher.sha256 carries no sha256"
 [ "$WANT" = "$GOT" ] || die "vendored launcher does not match its pin: pin=$WANT got=$GOT"
 
@@ -87,19 +142,49 @@ cp -R brand/assets                                     "$OUT/brand/assets"
 
 # --- manifest -----------------------------------------------------------------
 # Written LAST, in the bundle's own directory, relative paths, so it verifies
-# with a plain `cd bundle && sha256sum -c SHA256SUMS`. Every shipped file except
-# the manifest itself is listed; the gate re-derives that set and fails on any
-# omission, so this cannot drift out of sync silently.
+# with a plain `cd bundle && sha256sum -c SHA256SUMS` (or `shasum -a 256 -c` on a
+# Mac). Every shipped file except the manifest itself is listed; the gate
+# re-derives that set and fails on any omission, so this cannot drift silently.
+#
+# File order is LC_ALL=C sorted plain paths, not `find -print0 | sort -z`: BSD
+# sort has no -z, so that pipeline would silently produce a different order (or
+# fail) on macOS.
+#
+# A newline in a shipped filename would break the one-entry-per-line format, so
+# it is rejected rather than silently mis-encoded. Detected by asking `find` for
+# a name containing a newline directly. Two earlier attempts are recorded because
+# both looked right and were wrong, and each was measured with a probe tree:
+#   * `case "$_files" in *"<newline>"*)` matched on EVERY bundle — `$_files` is a
+#     newline-SEPARATED list, so the pattern matched the separators. It blocked a
+#     correct build outright.
+#   * counting `find` lines against newline-separated entries cannot work either:
+#     a filename with a newline becomes two lines, but so does the entry for the
+#     following real file, so the counts stay equal.
 say "== writing SHA256SUMS"
-( cd "$OUT" && find . -type f ! -name SHA256SUMS -print0 \
-    | sort -z \
-    | xargs -0 sha256sum | sed 's|  \./|  |' > SHA256SUMS )
+NL="$(printf '\nX')"
+NL="${NL%X}"
+_poison="$(cd "$OUT" && find . -type f -name "*${NL}*" -print -quit)"
+[ -z "$_poison" ] \
+    || die "a shipped path contains a newline — cannot be represented in SHA256SUMS"
+
+_files="$(cd "$OUT" && find . -type f ! -name SHA256SUMS | LC_ALL=C sort)"
+[ -n "$_files" ] || die "the bundle is empty — nothing to publish"
+
+(
+    cd "$OUT"
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        _hash_entry "${f#./}" || exit 1
+    done <<EOF
+$_files
+EOF
+) > "$OUT/SHA256SUMS"
 
 # --- self-check ---------------------------------------------------------------
 say "== verifying"
-( cd "$OUT" && sha256sum -c SHA256SUMS >/dev/null ) || die "SHA256SUMS does not verify"
+( cd "$OUT" && _sha256_check SHA256SUMS ) || die "SHA256SUMS does not verify"
 
-if ! ( cd "$OUT" && sh ./install.sh --print-brand-mode 2>/dev/null | grep -q "brand=${BRAND} " ); then
+if ! ( cd "$OUT" && sh ./install.sh --print-brand-mode 2>/dev/null | grep -qF "brand=${BRAND} " ); then
     die "the bundle does not resolve brand=${BRAND} when run from its own directory"
 fi
 

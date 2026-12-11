@@ -128,8 +128,10 @@ bash scripts/build-release-bundle.sh            # writes dist/, refuses stale me
 and asserted by `tests/shell/test-release-bundle.sh`, which runs **from inside the
 built bundle** and requires that `sh ./install.sh` resolves the shipped brand, that
 the launcher it executes is the pinned bytes, that `SHA256SUMS` covers every shipped
-file and verifies, and that the bundle's `install.sh` is **byte-identical** to the
-tree's.
+file and verifies, and that **every** bundled file — not just `install.sh` — is
+byte-identical to the tree's. Every negative control in that gate is asserted in both
+directions, because each of them has previously been wrong in one direction or the
+other.
 
 That gate exists because v0.1.1's published assets did none of it: they shipped a
 flat `upstream-launcher.sh` where `install.sh` resolves
@@ -138,6 +140,13 @@ who unpacked the release and ran `sh ./install.sh` got a hard error — or, with
 path patched by hand, an install that silently came out **de-branded**. Every tree
 gate stayed green throughout, because the tree has `vendor/` and `brand/`. See
 [docs/VALIDATION.md](docs/VALIDATION.md) §7.
+
+The build script and its gate are POSIX-shell + coreutils only, and **macOS is a
+supported dev host**: there is no `sha256sum` and no `sort -z` there, so hashing goes
+through the same `sha256sum` → `shasum` → `openssl` ladder `install.sh` already uses,
+and the manifest is written in `LC_ALL=C`-sorted order by an explicit loop rather
+than a NUL-sorting pipeline. The portability change is recorded in
+[docs/VALIDATION.md](docs/VALIDATION.md) §9.
 
 Rebuilding the pinned upstream — fetches the pins cold, re-checks that they are
 mutually independent, composes them, asserts the composed tree still carries every
