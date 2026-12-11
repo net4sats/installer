@@ -462,26 +462,31 @@ build rc=1
 `find . -type f -name "*${NL}*" -print -quit` — which was measured `clean` on the
 clean tree and `CAUGHT` on the poisoned one.
 
-### 9.3 The gate now asserts the guard in both directions, and against the script
+### 9.3 The gate now asserts the guard in both directions, by running the builder
 
 A control that only ever passes is not evidence, and a control that re-implements
 the thing it guards can drift away from it. `tests/shell/test-release-bundle.sh`
-therefore asserts, with four assertions rather than one:
+therefore runs the **real builder** — not a copy of its logic, and not a grep of
+its source text — once per poison, each against its own fresh staged tree:
 
-1. the guard does **not** fire on a clean tree (a false positive blocks real builds);
-2. the guard **does** fire on a filename containing a newline;
-3. the build script still contains that same `find … -name "*${NL}*"` detector;
-4. the superseded blanket `case` pattern has **not** come back.
+1. a clean tree builds (a false positive blocks every real release);
+2. a filename containing a **newline** is refused, and the message names the newline;
+3. a filename containing a **backslash** is refused, and the message names the backslash;
+4. a manifest that **omits** a shipped file is caught by the gate's own completeness
+   assertion (the whole gate is re-invoked on such a bundle).
 
-(3) and (4) were falsified before being trusted: mutating the script back to the
-`case` form makes them report
+An intermediate form asserted (3) and (4) by grepping the builder's *source text*
+for the detector. That was falsified twice — first as a control that re-implemented
+the detector inline, then as one that only matched its text — and both times the
+gate stayed green with the detector deleted. Those two text assertions are gone;
+the behavioural ones replaced them. Measured at HEAD:
 
 ```
-FAIL - the build script's newline detector has drifted from the one this gate asserts
-FAIL - the build script re-introduced the blanket case-pattern guard — it fires on EVERY bundle
+deleting the backslash clause   -> FAIL - the builder ships a backslash filename …
+neutering `if ! manifest_lists` -> FAIL - the gate PASSED a bundle whose SHA256SUMS omits a shipped file
 ```
 
-and restoring the fix makes them pass again.
+and restoring the code makes both pass again.
 
 ### 9.4 The identity assertion covered only `install.sh`
 

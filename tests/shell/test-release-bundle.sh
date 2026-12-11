@@ -113,18 +113,38 @@ else
     bad "control: the presence check is broken — it cannot tell present from absent"
 fi
 
-printf 'only-one\n' > "${_ctrl_dir}/one"
-printf 'only-two\n' > "${_ctrl_dir}/two"
-( cd "$_ctrl_dir" && _hash_entry one > SHA256SUMS.incomplete )
-if ( cd "$_ctrl_dir" && _sha256_check SHA256SUMS.incomplete ); then
-    : # a manifest listing only what exists does verify — expected
-fi
-if ( cd "$_ctrl_dir" && printf 'two\n' | while IFS= read -r f; do
-        grep -q " $f\$" SHA256SUMS.incomplete || { exit 1; }
-     done ) >/dev/null 2>&1; then
-    bad "control: the completeness check passes on a manifest that omits a file — it is worthless"
-else
-    ok "control: the completeness check catches a manifest that omits a file"
+#   2. a manifest that omits a file IS detected as incomplete — and detected by
+#      the REAL completeness assertion (section C), not by a private copy of its
+#      logic. The first version of this control re-implemented the check with its
+#      own `grep " $f\$"` loop; cold review measured that neutering the real
+#      assertion (`if ! manifest_lists` -> `if false`) left the whole gate at
+#      RESULT: PASS on a bundle whose SHA256SUMS omitted pins.tsv, because the
+#      control kept exercising its own copy. That is exactly the "a control that
+#      re-implements the detector can certify dead code" shape this file warns
+#      about. So this control now re-invokes the whole gate on a bundle with a
+#      deliberately omitted manifest entry and requires it to go red naming that
+#      entry. WB_NO_RECURSE marks the inner run so the control cannot recurse.
+#
+# (The presence control above stays: it is a one-line sanity check that `[ -f ]`
+# distinguishes present from absent, and it is cheap.)
+if [ "${WB_NO_RECURSE:-0}" != "1" ] && [ -d "$BUNDLE" ]; then
+    _omit="$(mktemp -d)"
+    cp -R "$BUNDLE"/. "$_omit"/
+    # Drop a real shipped file's entry. `pins.tsv` is chosen because it is small,
+    # required, and never itself the subject of another assertion here.
+    if grep -q '  pins\.tsv$' "${_omit}/SHA256SUMS"; then
+        ( cd "$_omit" && grep -v '  pins\.tsv$' SHA256SUMS > .s && mv .s SHA256SUMS )
+        if WB_NO_RECURSE=1 bash "$0" "$TREE" "$_omit" >"${_omit}.log" 2>&1; then
+            bad "control: the gate PASSED a bundle whose SHA256SUMS omits a shipped file — the completeness assertion is dead or vacuous"
+        elif grep -q 'SHA256SUMS omits' "${_omit}.log"; then
+            ok "control: the REAL completeness assertion catches a manifest that omits a shipped file"
+        else
+            bad "control: an omitted-entry bundle was rejected, but not by the completeness assertion: $(grep 'FAIL' "${_omit}.log" | head -1)"
+        fi
+    else
+        bad "control: could not stage an omitted manifest entry (pins.tsv not listed) — the completeness control did not run"
+    fi
+    rm -rf "$_omit" "${_omit}.log"
 fi
 
 #   3. the filename guard fires on a poisoned name and NOT on a clean one — and,
@@ -225,6 +245,16 @@ for rel in $REQUIRED; do
         bad "bundle is missing ${rel} — install.sh resolves this path at run time"
     fi
 done
+
+# The entry point must stay EXECUTABLE. README documents `./install.sh <IP> <PW>
+# <LN-ADDRESS>`; a 0644 bundle fails that with "permission denied" the moment a
+# customer unpacks it. `sh ./install.sh` and `curl | sh` still work either way,
+# which is exactly why this could regress unnoticed.
+if [ -x "${BUNDLE}/${WRAPPER}" ]; then
+    ok "bundle's ${WRAPPER} is executable (./install.sh works, as README documents)"
+else
+    bad "bundle's ${WRAPPER} is NOT executable — './install.sh' from README would fail with permission denied"
+fi
 
 SHIPPED_BRAND=""
 if [ -f "${BUNDLE}/brand/active" ]; then

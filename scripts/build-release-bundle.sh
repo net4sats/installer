@@ -130,7 +130,12 @@ fi
 say "== assembling release bundle into $OUT"
 install -d "$OUT/vendor" "$OUT/scripts" "$OUT/brand"
 
-install -m 0644 install.sh                             "$OUT/install.sh"
+# install.sh keeps its executable bit: README documents `./install.sh <IP> <PW>
+# <LN-ADDRESS>` as a supported path, and 0644 makes that fail with "permission
+# denied" on a bundle a customer has just unpacked. The other shipped files are
+# data and are 0644 so the bundle has one predictable mode for everything that is
+# not the entry point.
+install -m 0755 install.sh                             "$OUT/install.sh"
 install -m 0644 pins.tsv                               "$OUT/pins.tsv"
 install -m 0644 LICENSE                                "$OUT/LICENSE"
 install -m 0644 NOTICE                                 "$OUT/NOTICE"
