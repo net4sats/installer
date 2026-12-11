@@ -163,12 +163,34 @@ fi
 #      each asserts the message names ITS poison, not merely that the build
 #      refused something.
 stage_tree() {   # stage_tree <dir> -> a minimal buildable copy of the tree
-    mkdir -p "$1"
-    ( cd "$TREE" && tar -cf - install.sh pins.tsv LICENSE NOTICE \
-            vendor scripts/upstream-launcher.sha256 \
-            brand scripts/build-release-bundle.sh 2>/dev/null ) \
-        | tar -xf - -C "$1" 2>/dev/null
-    [ -f "$1/scripts/build-release-bundle.sh" ]
+    # A REAL COPY, not a tar archive of $TREE. This gate's negative controls write
+    # poison filenames into the staged tree's brand/assets, and `tar -cf - | tar -xf`
+    # PRESERVES symlinks: if anything under $TREE is a symlink (an operator's scratch
+    # tree, or a probe tree built out of symlinks to the checkout), the poison is
+    # written THROUGH it into the real repository. That happened on this host —
+    # `brand/assets/gam<newline>ma.png` and `back\slash.png` appeared in the tracked
+    # tree while the gate reported PASS. Copy the referenced files as files, and
+    # dereference brand/ explicitly so a symlinked input cannot redirect a write.
+    local dest="$1"
+    mkdir -p "$dest"
+    local f
+    for f in install.sh pins.tsv LICENSE NOTICE scripts/upstream-launcher.sha256 \
+             scripts/build-release-bundle.sh; do
+        [ -f "${TREE}/${f}" ] || return 1
+        mkdir -p "${dest}/$(dirname "$f")"
+        cp -p "${TREE}/${f}" "${dest}/${f}" || return 1
+    done
+    for f in vendor scripts brand; do
+        [ -e "${TREE}/${f}" ] || return 1
+        mkdir -p "${dest}/${f}"
+        # `cp -R <dir>/.` copies the CONTENTS, so a symlinked source directory is
+        # dereferenced once here instead of becoming a symlink writing back to $TREE.
+        cp -Rp "${TREE}/${f}/." "${dest}/${f}/" || return 1
+    done
+    # The staged brand must be a REAL directory tree, never a link back to $TREE.
+    [ ! -L "${dest}/brand" ] || return 1
+    [ -d "${dest}/brand/assets" ] || return 1
+    [ -f "${dest}/scripts/build-release-bundle.sh" ]
 }
 _build_script="${TREE}/scripts/build-release-bundle.sh"
 NL="$(printf '\nX')"
@@ -177,6 +199,32 @@ NL="${NL%X}"
 _scratch="$(mktemp -d)"
 # `brand/active` is read by the builder; a staged tree missing it is unusable.
 if stage_tree "${_scratch}/clean"; then
+    # (0) THE STAGED TREE MUST NOT LINK BACK TO $TREE. This gate writes poison
+    #     filenames into the staged brand/assets; if staging produced a symlink,
+    #     those writes land in the REAL repository. Observed on this host: staging
+    #     via `tar` preserved a symlinked brand/, and the two poison names below
+    #     appeared in the tracked tree while the gate still reported PASS.
+    escapes=""
+    for f in brand brand/assets scripts vendor; do
+        [ -L "${_scratch}/clean/${f}" ] && escapes="$escapes $f"
+    done
+    if [ -z "$escapes" ]; then
+        ok "control: the staged tree is real files — the poison controls cannot write into \$TREE"
+    else
+        bad "control: the staged tree carries symlink(s) back into \$TREE:$escapes — poison writes would corrupt the tracked tree"
+    fi
+    # And the staged brand must be an independent copy: adding a file to it must not
+    # appear in $TREE. That is the property, measured, not inferred from `-L`.
+    _probe="stage-probe-$$.png"
+    printf 'x' > "${_scratch}/clean/brand/assets/${_probe}" 2>/dev/null || true
+    if [ -e "${TREE}/brand/assets/${_probe}" ]; then
+        bad "control: a file written to the staged brand/assets appeared in \$TREE — staging aliases the real tree"
+        rm -f -- "${TREE}/brand/assets/${_probe}"
+    else
+        ok "control: a file written to the staged brand/assets does NOT appear in \$TREE"
+    fi
+    rm -f -- "${_scratch}/clean/brand/assets/${_probe}"
+
     # (a) clean tree -> the builder MUST succeed. A false positive here blocks
     #     every real release, which is what the superseded `case` form did.
     if bash "${_scratch}/clean/scripts/build-release-bundle.sh" "${_scratch}/out-clean" >/dev/null 2>&1; then
