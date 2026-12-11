@@ -100,6 +100,7 @@ scripts/upstream-launcher.sha256      its recorded sha256 (verified every run)
 pins.tsv                         every pinned upstream ref + commit (DATA)
 scripts/build-pinned-upstream.sh compose + verify + build the pinned upstream
 scripts/build-release-bundle.sh  assemble the PUBLISHED artifact (dist/)
+scripts/readback-router-branding.sh  read the four names back FROM a router
 brand/active                     which descriptor is the default (DATA)
 brand/<id>.json + brand/assets/  the brand input set
 tests/shell/                     the gates (no network, no router, no Go)
@@ -121,8 +122,25 @@ bash tests/shell/test-debrand-passthrough.sh    # no-brand path stays byte-ident
 bash tests/shell/test-macos-shasum.sh           # the digest ladder works without sha256sum
 bash tests/shell/test-posix-invocation.sh       # the documented one-liner under sh/bash/dash
 bash tests/shell/test-release-bundle.sh         # the PUBLISHED bundle runs, branded
+bash tests/shell/test-router-readback.sh        # the read-back FAILS on an unbranded router
 bash tests/shell/test-licence-attribution.sh    # GPL-3.0 obligations are enforced
 ```
+
+### The one check no other gate can make
+
+Every gate above tests a *repository artifact*. None of them can tell whether a deploy
+actually branded the router, because the brand is read-or-default — an under-branded
+router installs, boots and takes payments like a correct one. That read-back is the
+card's load-bearing criterion, and it is a tool you run at a router:
+
+```sh
+scripts/readback-router-branding.sh --ssh 192.168.8.1     # read-only; writes nothing
+```
+
+It asserts `tollgate.brand`, the hostname, the captive SSID and the NDS `gatewayname`
+against the brand token, and that ONE device code names all of them. It exits non-zero
+and names the specific name that disagrees. `--from-fixture <dir>` runs the same
+assertions without a router, which is how the gate falsifies it.
 
 CI runs all of them. The workflow iterates `tests/shell/test-*.sh` and asserts how many
 it executed, because eight of the twelve gates were, at one point, not wired into CI at

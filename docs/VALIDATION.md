@@ -770,3 +770,172 @@ FAIL - the exec path forwards more than $ARGS (brand would reach the launcher):
 Gate now 24 assertions, rc=0. `install.sh` is unchanged by this — the assertion was
 wrong, not the wrapper — which is the point: **a gate can be less correct than the code
 it guards, and stay green about it.**
+
+---
+
+## 11. 2026-12-11 — the load-bearing assertion had no instrument at all
+
+The card singles out one acceptance criterion as load-bearing:
+
+> Read back FROM the router: UCI `tollgate.brand` == `net4sats`; hostname
+> `net4sats-<code>`; captive SSID `!Net4sats-<code>`; NDS `gatewayname` == that SSID
+> with its `" Portal"` suffix. **This read-back is load-bearing** — the brand is
+> read-or-default and never asserted, so an under-branded router passes every other
+> gate silently.
+
+Measured this pass: **no instrument in this repository could perform that read-back.**
+`grep -l 'ssh|uci -q get' scripts/*.sh tests/shell/*.sh` returned nothing. Every gate
+here tests a *repository artifact* — the wrapper's argv, the bundle's layout, the
+pin's digest — and none of them can see a router. So the one criterion that is designed
+to be loud had no way to be asked.
+
+That absence is worse than a wrong gate: a wrong gate is at least run. It also explains
+why five consecutive dispatches could report "all gates green, 129 assertions" while the
+criterion they exist to serve was never once evaluated.
+
+### 11.1 `scripts/readback-router-branding.sh`
+
+A read-only read-back with **two readers over one set of assertions**:
+
+| Reader | Use |
+|---|---|
+| `--ssh <host>` | one round trip, `uci -q get` for the four values plus the wireless `ssid`s; writes nothing (no `uci commit`, no service restart) |
+| `--from-fixture <dir>` | the same four values from files, so the assertions can be falsified without a router |
+
+The assertions are a single block run over whichever reader answered, so a passing
+fixture run exercises the same code that judges a real router. That matters: a fixture
+reader with its own weaker check would certify nothing, which is the defect class §10
+records five instances of.
+
+It asserts the code names all four names (the one-device-code contract) and refuses to
+pass when no code can be read — an empty read is a FAIL, never a silent success.
+
+The brand token is **derived from `brand/active`**, never spelled: the carrier rule
+scans `tests/` and `scripts/`, caught the first draft of both new files, and the fix was
+to derive (the pattern this repo already documents), not to add an exemption.
+
+### 11.2 `tests/shell/test-router-readback.sh` — RED observed first
+
+Eleven assertions, each a way a real deploy goes wrong:
+
+| Fixture | Expectation |
+|---|---|
+| fully branded | PASS (without this a gate that always fails looks fine) |
+| unbranded (`tollgate-XXXX`, `!TollGate-XXXX`) | FAIL, and the message **names** the record and the hostname |
+| half-branded (names branded, record absent) | FAIL, naming the *missing* record; the hostname is still reported `ok` so the fault is localised |
+| three names (SSID carries a different code) | FAIL |
+| un-named (no code anywhere) | FAIL, saying the identity could not be read |
+| no target | FAIL |
+
+Falsified against the real tool: disabling only the brand-record assertion makes the
+gate fail with
+
+```
+FAIL - a HALF-branded router PASSED — the brand record is not actually being checked
+RESULT: FAIL — 3 assertion(s) failed   (rc=2)
+```
+
+and restoring it returns rc=0. The half-branded row is the important one — it is
+exactly the shape the pinned base installer produces today (it writes the names from
+literals and never writes the brand record), so it is the case a hardware run would hit
+first.
+
+### 11.3 The ssh reader was exercised, not left as dead code
+
+A fixture cannot reach the `--ssh` branch, and an untested reader is exactly what §10
+warns about. Exercised against a stub `ssh` + stub `uci` (a router answering the four
+reads), both directions:
+
+```
+$ ./scripts/readback-router-branding.sh --ssh <stub> --token net4sats   # branded
+ok   - tollgate.brand == 'net4sats'
+ok   - hostname == 'net4sats-OQ3Q'
+ok   - captive SSID '!Net4sats-OQ3Q' is present
+ok   - nodogsplash gatewayname == '!Net4sats-OQ3Q Portal'
+ok   - one device code (OQ3Q) names the hostname and the captive SSID
+RESULT: PASS                                                          (rc=0)
+
+$ ...same stub answering the upstream default (tollgate / !TollGate-…)
+FAIL - tollgate.brand is 'tollgate', want 'net4sats' — the brand record did not land
+FAIL - hostname is 'tollgate-OQ3Q', want 'net4sats-OQ3Q' — router is not named for the brand
+FAIL - no captive SSID '!Net4sats-OQ3Q'; the router advertises: !TollGate-OQ3Q !TollGate-OQ3Q
+FAIL - nodogsplash gatewayname is '!TollGate-OQ3Q Portal', want '!Net4sats-OQ3Q Portal'
+RESULT: FAIL — 4 assertion(s) failed                                  (rc=2)
+```
+
+This is a stub, not a router. It proves the code path runs and discriminates; it does
+**not** satisfy the card's hardware criterion, which still needs a real router.
+
+### 11.4 Gate state, observed this pass
+
+```
+build-release-bundle.sh                    rc=0
+test-busybox-tr.sh                         rc=0  ok=1   FAIL=0
+test-debrand-passthrough.sh                rc=0  ok=24  FAIL=0
+test-documented-urls-resolve.sh            rc=0  ok=4   FAIL=0
+test-landing-page.sh                       rc=0  ok=8   FAIL=0
+test-licence-attribution.sh                rc=0  ok=22  FAIL=0
+test-macos-shasum.sh                       rc=0  ok=8   FAIL=0
+test-piped-brand.sh                        rc=0  ok=1   FAIL=0
+test-piped-descriptor.sh                   rc=0  ok=6   FAIL=0
+test-portal-feature-guard.sh               rc=0  ok=10  FAIL=0
+test-portal-skin-contract.sh               rc=0  ok=9   FAIL=0
+test-posix-invocation.sh                   rc=0  ok=8   FAIL=0
+test-release-bundle.sh                     rc=0  ok=28  FAIL=0
+test-router-readback.sh                    rc=0  ok=11  FAIL=0     ← new
+                                           140 assertions, 0 FAIL
+shellcheck --severity=error …              rc=0
+gates on disk: 13   executed in this step: 9   expected: 9  (CI count assertion holds)
+```
+
+`scripts/build-pinned-upstream.sh` also re-ran this pass (3 independent pins composed,
+`go build` + `go test` green, all three launcher digests agree) — so the pins still hold,
+which is the other thing five dispatches could have silently drifted.
+
+### 11.5 The blocker, re-measured a third time — and it is narrower than recorded
+
+§8 of the earlier pass says the brand seam on upstream `main` is "callable-but-uncalled".
+Re-measured this pass, that is still true of `SetBrandToken`/`brandTokenCommands`
+(definition + tests only; no flag registers `--brand`). But the same `git log` shows the
+**router-side half already merged** and it is not in any pin:
+
+```
+#170 eae34a3  (merged into upstream main, 2026-11-02)
+  deploy.go deviceIdentityScript now reads /etc/tollgate/brand and derives
+  HOSTNAME  = <brand>-<CODE>
+  SSID      = !<Display>-<CODE>
+  GATEWAY   = !<Display>-<CODE> Portal
+  merge-base with the base pin = e9a8550; the pin is NOT an ancestor of it
+```
+
+(The `brand.go`/`brand_assets.go` seam landed earlier as #153 `7f7ef02`, same
+merge-base. The *router-side* read of `/etc/tollgate/brand` is #170 — measured with
+`git log -S'BRAND_RAW'`, not inferred from the PR title.)
+
+So `tollgate.brand` as a UCI **record** is still un-written by anything
+(`git grep 'uci.*set tollgate.brand'` in both the installer pin and the module pin:
+0 hits) — the card's `UCI tollgate.brand == net4sats` sub-assertion genuinely needs
+WP-A'. But the other three names *can* be produced at the current pin lineage if
+`/etc/tollgate/brand` exists on the router before the module's one-shot `load_brand()`
+runs — which is what that file is for, and what the module pin's own README documents.
+
+The shell still must not write it (the plan's rejected-"3-line ssh bridge" rule: a
+late file cannot retro-brand, and it renames a router the installer just branded). The
+honest statement is therefore:
+
+- **names** — reachable with a brand file present at first boot; **not** reachable by
+  this shell alone, because the installer binary at the pin never supplies one.
+- **`tollgate.brand` UCI record** — needs WP-A' A1/A2 (module) and A3/A5 (installer).
+
+§8's summary ("cannot pass by any change in this repository") stands; what changes is
+that the gap is now *measured per sub-assertion* rather than stated once, and this
+repository now ships the instrument that will report it the day it is closed.
+
+### 11.6 Still not verified — unchanged
+
+- **No router, no deploy, no payment.** The read-back is gated against fixtures and a
+  stub, not against hardware.
+- **No macOS host.**
+- **No release cut.** v0.1.1's assets are stale; `main` installs correctly over a pipe
+  (re-observed this pass in a clean `debian:stable-slim`: `brand=net4sats`, rc=0).
+
