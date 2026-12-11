@@ -160,12 +160,26 @@ cp -R brand/assets                                     "$OUT/brand/assets"
 #   * counting `find` lines against newline-separated entries cannot work either:
 #     a filename with a newline becomes two lines, but so does the entry for the
 #     following real file, so the counts stay equal.
-say "== writing SHA256SUMS"
+# Two filename shapes the manifest format cannot represent unambiguously, and
+# both of which fail SILENTLY rather than loudly if they reach a release:
+#
+#   * a NEWLINE breaks the one-entry-per-line format outright.
+#   * a BACKSLASH makes GNU `sha256sum` treat the line as escaped: it writes a
+#     leading `\` on a line it generates, and on `-c` it reports "improperly
+#     formatted" and SKIPS the entry. Measured: a manifest listing
+#     `ass/back\slash.png`, tampered afterwards, still exits **0** under
+#     `sha256sum -c` on Linux — a shipped file that is never checked while
+#     verification reports success. (`shasum -c` on macOS does catch it, which is
+#     exactly why relying on one tool would have hidden this.)
+#
+# Rejecting both at build time is the only honest option: the alternative is a
+# release whose own verifier quietly skips one of its files.
+say "== checking shipped filenames the manifest cannot represent"
 NL="$(printf '\nX')"
 NL="${NL%X}"
-_poison="$(cd "$OUT" && find . -type f -name "*${NL}*" -print -quit)"
+_poison="$(cd "$OUT" && find . -type f \( -name "*${NL}*" -o -name '*\\*' \) -print -quit)"
 [ -z "$_poison" ] \
-    || die "a shipped path contains a newline — cannot be represented in SHA256SUMS"
+    || die "a shipped path contains a newline or backslash — SHA256SUMS cannot represent it, and sha256sum -c would skip it silently: $_poison"
 
 _files="$(cd "$OUT" && find . -type f ! -name SHA256SUMS | LC_ALL=C sort)"
 [ -n "$_files" ] || die "the bundle is empty — nothing to publish"

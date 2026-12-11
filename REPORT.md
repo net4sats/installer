@@ -538,3 +538,268 @@ ever passes.
   `pkgverify.go`: "it is never required for a public release") the same tree is
   green — R4 is that run. Both runs are kept in `evidence/`.
 - No router, no binary download, no portal work: out of scope for this card.
+
+---
+
+# 2026-12-11 — run 1543: recovered a crashed pass, fixed three build-path defects
+
+**Card:** `t_wpb_shell` · **Branch:** `worker-base/WP-B-release-bundle` @ `30a1013`
+(pushed, observed) · **PR:** https://github.com/net4sats/installer/pull/20 (OPEN,
+MERGEABLE, CI `shell-gates` pass)
+
+Appended rather than replacing: the sections above are dated records and rewriting them
+would destroy them.
+
+## 0. The card's premise is stale
+
+The card still says *"Create `net4sats/installer` (the repo does not exist — 404)"*. It
+exists and has since 2026-10-16T21:03Z, with tags and a release. Re-measured from the API
+this run. This is the third dispatch against a repo that is already built.
+
+## 1. What this pass was
+
+Recovering the previous run's uncommitted work after it was OOM-killed mid-flight,
+mid-way through a macOS-portability change. The uncommitted diff **did not build**. This
+pass fixed it, strengthened the gate, pushed, and verified CI.
+
+## 2. De-brand: proven by identity, not by assertion
+
+```
+$ git diff origin/main..HEAD --name-only
+.github/workflows/gates.yml
+.gitignore
+README.md
+docs/VALIDATION.md
+scripts/build-release-bundle.sh
+scripts/local-gates.sh
+tests/shell/test-release-bundle.sh
+
+$ git diff origin/main..HEAD -- install.sh      # (empty)
+$ git show origin/main:install.sh | sha256sum
+ab869c393f806371d98f687fc5de126a785c315538d35488a9da96ad5f634606  -
+$ sha256sum install.sh
+ab869c393f806371d98f687fc5de126a785c315538d35488a9da96ad5f634606  install.sh
+```
+
+`install.sh`, `brand/active`, `vendor/upstream-install-and-test.sh`,
+`scripts/upstream-launcher.sha256` and `pins.tsv` are untouched — never in the diff. The
+de-brand gate still passes, 22 assertions, rc=0.
+
+## 3. Three defects fixed (each with a RED observed first)
+
+### 3.1 The bundle build could not run on macOS
+
+`sha256sum`, `sha256sum -c` and `find -print0 | sort -z | xargs -0` are all unavailable on
+a stock Mac, on a repo that declares macOS a supported dev host
+(`tests/shell/test-macos-shasum.sh` exists for exactly this reason). Fixed with
+`install.sh`'s own `sha256sum` → `shasum` → `openssl` ladder and an explicit
+`LC_ALL=C sort` + `while read` manifest loop.
+
+### 3.2 The newline-in-filename guard was wrong twice, in opposite directions
+
+| Form | Clean tree | Poisoned tree | Verdict |
+|---|---|---|---|
+| `case "$_files" in *"<newline>"*)` | **fires** | fires | wrong — `$_files` is the newline-**separated** list; matched the separators. Blocked **every** build. |
+| `find` line-count vs entry-count | clean | **clean** | wrong — a poisoned name adds a line but so does the next entry. Never fires. |
+
+Observed against the real script:
+
+```
+ERROR: a shipped path contains a newline — cannot be represented in SHA256SUMS
+build rc=1
+```
+
+Fixed by asking `find` for the poisoned name directly, measured `clean` / `CAUGHT`.
+
+### 3.3 The identity assertion covered only `install.sh`
+
+A bundle could ship an older vendored launcher **and the older pin that matches it** and
+pass — the two agree with each other and with nothing else. The launcher is the only file
+that executes. Now every shipped file is compared to the tree at the same relative path.
+
+## 4. Gate strengthened 18 → 22 assertions, and the new ones were falsified
+
+The newline control is asserted in four directions: no false positive on a clean tree, a
+true positive on a poisoned name, the script still contains the detector, and the blanket
+`case` pattern has not returned. Reverting the guard in a copy of the script makes the
+drift assertions RED:
+
+```
+FAIL - the build script's newline detector has drifted from the one this gate asserts
+FAIL - the build script re-introduced the blanket case-pattern guard — it fires on EVERY bundle
+```
+
+An independent probe suite (written separately from the repo's gate) also verified C1–C4.
+Its first cut **false-positived** on `sort -z` by matching the *comments* explaining why
+`sort -z` is not used — the same class of defect as the guard that fired on clean trees.
+Recorded rather than quietly fixed.
+
+## 5. Gates, observed
+
+```
+build-release-bundle.sh                    rc=0
+test-debrand-passthrough.sh                rc=0  ok=22  FAIL=0
+test-licence-attribution.sh                rc=0  ok=22  FAIL=0
+test-release-bundle.sh                     rc=0  ok=22  FAIL=0
+  … all 13 gates rc=0
+shellcheck --severity=error …              rc=0
+```
+
+CI at the pushed head `30a1013`: `shell-gates` **pass** on both the push run
+(48698008466) and the pull_request run (48698014201).
+
+## 6. The blocker, re-measured: the brand seam upstream is dead code
+
+```
+upstream main = 866608bc91df80ef1c53dc9354abbdbf39998a65
+  os.Getenv("TOLLGATE_BRAND")  → 0 hits
+  TOLLGATE_BRAND               → 1 hit, a comment
+  SetBrandToken                → definition + test only
+  brandTokenCommands           → definition + test only
+  brandedDeviceIdentity        → definition + test only
+  brandedHTML                  → definition + test only
+
+base pin = 9efbd13b45406f6189ed00d9cb9a9e62b757a926
+  /etc/tollgate/brand          → 0 hits
+  TOLLGATE_BRAND               → 0 hits
+```
+
+The merged seam is callable-but-uncalled; `brand_assets.go:106`'s comment describes a flag
+and an env read that do not exist. The card's router read-back therefore **cannot pass by
+any change in this repository** — it needs WP-A' upstream. Recorded, not worked around.
+
+## 7. Limits
+
+- **No release cut.** v0.1.1's published assets are still the broken ones.
+- **No router touched.** No SSH, flash, deploy or payment.
+- **No macOS host here** — the fix is portability by construction, not a Mac run.
+- **PR #20 is OPEN.** Nothing pushed to `main`.
+
+## 8. Next, in order
+
+1. WP-A' (upstream brand wiring) — the single blocker.
+2. Merge PR #20, cut v0.1.2, verify the published assets run and resolve `brand=net4sats`.
+3. Hardware read-back on a vanilla OpenWrt router.
+4. A real Mac for the macOS leg.
+5. Guest portal (separate work package).
+
+---
+
+# 2026-12-11 — run 1545: the previous pass's new control was vacuous
+
+**Card:** `t_wpb_shell` · **Branch:** `worker-base/WP-B-release-bundle` · **PR:**
+https://github.com/net4sats/installer/pull/20
+
+This pass recovered the uncommitted tail of run 1543 (it was OOM-killed mid-write),
+verified it, and found that one of the two controls it added **could not fail**.
+
+## 1. What run 1543 left uncommitted
+
+Two real hardening changes, both sound:
+
+- `build-release-bundle.sh` refuses shipped names containing a **backslash**, not just a
+  newline. Sound: measured on this host, a bundle shipping `brand/assets/back\slash.png`
+  produces a `SHA256SUMS` line GNU `sha256sum -c` reports as *"1 line is improperly
+  formatted"* and **skips** — while still exiting **0**. Tampering with that file then
+  still verified clean at rc=0. A release whose own verifier skips one of its files.
+- `test-release-bundle.sh` no longer exempts bundle files that have no counterpart in the
+  tree. Sound: the old `[ -f "${TREE}/${rel}" ] || continue` made the "byte-identical"
+  assertion vacuous for every foreign file.
+
+## 2. The defect this pass found: control (c) was unfalsifiable
+
+Run 1543's step (c) asserted the backslash refusal like this:
+
+```
+printf 'x\n' > "${_scratch}/tree/brand/assets/back\\slash.png"
+if bash …build-release-bundle.sh "${_scratch}/out-bslash" …; then
+    bad "…ships a backslash filename…"
+elif grep -qi 'backslash' "${_scratch}/bslash.log"; then     # ← passes either way
+    ok  "…REFUSES a backslash filename…"
+```
+
+Two independent reasons it always passed:
+
+1. **Shared, already-poisoned tree.** Step (b) had just written a *newline* filename into
+   the same `${_scratch}/tree`. The builder therefore aborted on the newline before it
+   ever looked at the backslash.
+2. **The message matches both poisons.** The guard's message is *"a shipped path contains
+   a newline **or backslash**"*, so `grep -qi 'backslash'` matched the newline failure.
+   The `else bad "…unrelated reason"` branch was dead code.
+
+**Measured, not reasoned:** deleting the backslash detector from
+`build-release-bundle.sh` entirely (`find . -type f -name "*${NL}*"`, backslash clause
+removed) and re-running the gate gave `ok - …REFUSES a backslash filename`, RESULT: PASS.
+The control certified the opposite of the truth.
+
+This is the same class of defect the file's own comment warns about — *"a control that
+only re-implements the detector can also certify dead code"* — reintroduced by the fix
+for it. Recorded because it is exactly how a green gate lies.
+
+## 3. Fix, with RED observed first
+
+`stage_tree()` now stages a **fresh minimal tree per step**, so no step can be decided by
+a sibling's poison, and each step asserts its own message. Then, against the builder with
+the backslash clause still deleted:
+
+```
+ok   - control: the builder SUCCEEDS on a clean tree (the guard has no false positive)
+ok   - control: the builder REFUSES a newline filename, with a message naming the reason
+FAIL - control: the builder ships a backslash filename, which sha256sum -c skips silently while exiting 0
+RESULT: FAIL — 1 assertion(s) failed
+```
+
+RED observed at the mutated builder. With the real builder restored, the same gate:
+
+```
+test-release-bundle.sh    rc=0  ok=24  FAIL=0
+```
+
+## 4. Both new controls mutation-tested
+
+| Detector removed | Control that must go red | Observed |
+|---|---|---|
+| backslash clause in `find` | "REFUSES a backslash filename" | **RED**, then GREEN restored |
+| `FOREIGN=` accumulation | "identity check REJECTS a bundle-only file" | **RED**, then GREEN restored |
+
+The foreign-file mutation was checked the same way: reverting `FOREIGN="${FOREIGN} ${rel}"`
+to `continue` in a scratch copy produced
+`FAIL - control: the identity check PASSED a bundle carrying a file the tree does not have`.
+
+## 5. Full gate run, observed
+
+```
+build-release-bundle.sh                      rc=0
+test-busybox-tr.sh                           rc=0  ok=1   FAIL=0
+test-debrand-passthrough.sh                  rc=0  ok=22  FAIL=0
+test-documented-urls-resolve.sh              rc=0  ok=4   FAIL=0
+test-landing-page.sh                         rc=0  ok=8   FAIL=0
+test-licence-attribution.sh                  rc=0  ok=22  FAIL=0
+test-macos-shasum.sh                         rc=0  ok=2   FAIL=0
+test-piped-brand.sh                          rc=0  ok=1   FAIL=0
+test-piped-descriptor.sh                     rc=0  ok=6   FAIL=0
+test-portal-feature-guard.sh                 rc=0  ok=10  FAIL=0
+test-portal-skin-contract.sh                 rc=0  ok=9   FAIL=0
+test-posix-invocation.sh                     rc=0  ok=8   FAIL=0
+test-release-bundle.sh                       rc=0  ok=24  FAIL=0
+```
+
+## 6. De-brand default still byte-identical
+
+`install.sh` is not in the branch diff and hashes identically to `origin/main`:
+
+```
+$ git diff origin/main..HEAD -- install.sh        # (empty)
+ab869c393f806371d98f687fc5de126a785c315538d35488a9da96ad5f634606  install.sh
+ab869c393f806371d98f687fc5de126a785c315538d35488a9da96ad5f634606  (origin/main:install.sh)
+```
+
+The 22-assertion de-brand passthrough gate is green. Unbranded behaviour is unchanged.
+
+## 7. Limits (unchanged)
+
+- **No release cut.** v0.1.1's assets are still the stale ones; that is an operator call.
+- **No router, no payment, no macOS host.** Not exercised.
+- **PR #20 is OPEN.** Nothing pushed to `main`.
+- The card's headline premise ("repo does not exist — 404") remains wrong; the repo has
+  existed since 2026-10-16. Third dispatch against it.

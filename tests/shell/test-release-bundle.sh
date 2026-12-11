@@ -87,13 +87,24 @@ FAIL=0
 ok()  { printf 'ok   - %s\n' "$1"; }
 bad() { FAIL=$((FAIL + 1)); printf 'FAIL - %s\n' "$1" >&2; }
 
+# manifest_lists <manifest> <name> -> 0 if the manifest has an entry for exactly
+# <name>. Split out so a control can exercise it directly with adversarial names.
+# A filename is not a regex and not a substring: `brack[1].png`, `star*.png` and
+# `back\slash.png` are all legal shipped names, and `a.png` must not be satisfied
+# by an entry for `ba.png`.
+manifest_lists() {
+    awk 'NF>=2 { sub(/^[^ ]+  /, ""); print }' "$1" 2>/dev/null \
+        | grep -qxF -- "$2"
+}
+
 # ── negative controls ───────────────────────────────────────────────────────
 # A gate that has never been seen to fail is not evidence. These prove the two
 # properties this gate depends on actually fire:
 #   1. a missing file IS detected as missing;
 #   2. a manifest that omits a file IS detected as incomplete.
 _ctrl_dir="$(mktemp -d)"
-trap 'rm -rf "$_ctrl_dir"' EXIT INT TERM
+_scratch=""
+trap 'rm -rf "$_ctrl_dir" ${_scratch:+"$_scratch"}' EXIT INT TERM
 
 : > "${_ctrl_dir}/present"
 if [ -f "${_ctrl_dir}/present" ] && [ ! -f "${_ctrl_dir}/absent" ]; then
@@ -116,49 +127,73 @@ else
     ok "control: the completeness check catches a manifest that omits a file"
 fi
 
-#   3. the newline-in-filename guard fires on a poisoned name and NOT on a clean
-#      one. Both halves are asserted, because the first two forms of this guard
-#      were wrong in opposite directions: a `case` pattern on the newline-
-#      separated file list fired on every clean bundle (blocking correct builds),
-#      and a line-count comparison never fired at all. A guard asserted only in
-#      one direction would have shipped again.
+#   3. the filename guard fires on a poisoned name and NOT on a clean one — and,
+#      crucially, is exercised by running the REAL BUILDER, not a copy of its
+#      logic. The first two forms of this guard were wrong in opposite
+#      directions: a `case` pattern on the newline-separated file list fired on
+#      every clean bundle (blocking correct builds), and a line-count comparison
+#      never fired at all. A control that only re-implements the detector can
+#      also certify dead code: cold review showed that leaving the detector text
+#      in the script while making it inert kept every grep-based assertion green.
+#      So the builder itself is run, three times, each against its OWN fresh copy
+#      of the tree. One shared tree is not enough: with step (b)'s newline file
+#      still present, step (c) fails for the newline reason and its assertion
+#      passes even when the backslash detector has been deleted outright —
+#      measured, by deleting it. Each step therefore stages its own tree, and
+#      each asserts the message names ITS poison, not merely that the build
+#      refused something.
+stage_tree() {   # stage_tree <dir> -> a minimal buildable copy of the tree
+    mkdir -p "$1"
+    ( cd "$TREE" && tar -cf - install.sh pins.tsv LICENSE NOTICE \
+            vendor scripts/upstream-launcher.sha256 \
+            brand scripts/build-release-bundle.sh 2>/dev/null ) \
+        | tar -xf - -C "$1" 2>/dev/null
+    [ -f "$1/scripts/build-release-bundle.sh" ]
+}
+_build_script="${TREE}/scripts/build-release-bundle.sh"
 NL="$(printf '\nX')"
 NL="${NL%X}"
-_poison_dir="$(mktemp -d)"
-mkdir -p "${_poison_dir}/clean" "${_poison_dir}/dirty"
-: > "${_poison_dir}/clean/alpha"
-: > "${_poison_dir}/clean/beta"
-: > "${_poison_dir}/dirty/alpha"
-: > "${_poison_dir}/dirty/$(printf 'gam\nma')"
-_c_clean="$(cd "${_poison_dir}/clean" && find . -type f -name "*${NL}*" -print -quit)"
-_c_dirty="$(cd "${_poison_dir}/dirty" && find . -type f -name "*${NL}*" -print -quit)"
-if [ -z "$_c_clean" ]; then
-    ok "control: the newline guard does NOT fire on a clean tree (a false positive blocks real builds)"
-else
-    bad "control: the newline guard fires on a clean tree — it would block every build"
-fi
-if [ -n "$_c_dirty" ]; then
-    ok "control: the newline guard DOES fire on a filename containing a newline"
-else
-    bad "control: the newline guard misses a filename containing a newline — the manifest would be mis-encoded"
-fi
-rm -rf "$_poison_dir"
 
-# The control above asserts a REIMPLEMENTATION, so on its own it can drift from
-# the script and still pass. Pin it to the script: the build script must contain
-# the same `find -name "*${NL}*"` detector, and the superseded blanket `case`
-# pattern must not come back. Both directions, because the previous form failed
-# in one direction and the one before that failed in the other.
-_build_script="${TREE}/scripts/build-release-bundle.sh"
-if [ -f "$_build_script" ] && grep -q 'find . -type f -name "\*${NL}\*" -print -quit' "$_build_script"; then
-    ok "the build script uses the same newline detector this control asserts"
+_scratch="$(mktemp -d)"
+# `brand/active` is read by the builder; a staged tree missing it is unusable.
+if stage_tree "${_scratch}/clean"; then
+    # (a) clean tree -> the builder MUST succeed. A false positive here blocks
+    #     every real release, which is what the superseded `case` form did.
+    if bash "${_scratch}/clean/scripts/build-release-bundle.sh" "${_scratch}/out-clean" >/dev/null 2>&1; then
+        ok "control: the builder SUCCEEDS on a clean tree (the guard has no false positive)"
+    else
+        bad "control: the builder FAILS on a clean tree — the guard fires when it should not"
+    fi
 else
-    bad "the build script's newline detector has drifted from the one this gate asserts"
+    bad "could not stage a scratch tree to exercise the builder"
 fi
-if [ -f "$_build_script" ] && grep -q '^\s*case "\$_files" in$' "$_build_script"; then
-    bad "the build script re-introduced the blanket case-pattern guard — it fires on EVERY bundle"
-else
-    ok "the build script does not use the blanket case-pattern guard (it fired on clean bundles)"
+
+# (b) newline in a shipped name -> must be refused, naming the newline.
+if stage_tree "${_scratch}/nl"; then
+    printf 'x\n' > "${_scratch}/nl/brand/assets/$(printf 'gam\nma').png"
+    if bash "${_scratch}/nl/scripts/build-release-bundle.sh" "${_scratch}/out-nl" >"${_scratch}/nl.log" 2>&1; then
+        bad "control: the builder SUCCEEDS with a newline in a shipped filename — the manifest would be mis-encoded"
+    elif grep -qi 'newline' "${_scratch}/nl.log"; then
+        ok "control: the builder REFUSES a newline filename, with a message naming the reason"
+    else
+        bad "control: the builder failed on a newline filename for an unrelated reason: $(tail -1 "${_scratch}/nl.log")"
+    fi
+fi
+
+# (c) backslash in a shipped name -> must also be refused, naming the backslash.
+#     GNU `sha256sum -c` reports "improperly formatted" and SKIPS the entry while
+#     still exiting 0, so shipping one means shipping a file that is never
+#     verified and a release that claims to verify. Measured on this host: a
+#     tampered `back\slash.png` still verified clean, rc=0.
+if stage_tree "${_scratch}/bs"; then
+    printf 'x\n' > "${_scratch}/bs/brand/assets/back\\slash.png"
+    if bash "${_scratch}/bs/scripts/build-release-bundle.sh" "${_scratch}/out-bs" >"${_scratch}/bs.log" 2>&1; then
+        bad "control: the builder ships a backslash filename, which sha256sum -c skips silently while exiting 0"
+    elif grep -qi 'backslash' "${_scratch}/bs.log"; then
+        ok "control: the builder REFUSES a backslash filename (sha256sum -c would skip it silently)"
+    else
+        bad "control: a backslash filename was refused for an unrelated reason: $(tail -1 "${_scratch}/bs.log")"
+    fi
 fi
 
 # ── the bundle must exist at all ────────────────────────────────────────────
@@ -216,19 +251,31 @@ fi
 # version compared only the wrapper, which meant a bundle could carry an
 # out-of-date vendored launcher (and its matching out-of-date pin) and still
 # pass — the two "files" would agree with each other and with nothing else.
-# A file that exists in the tree at the same relative path must be identical;
-# bundle-only files (SHA256SUMS) are exempt because the tree has no such path.
+#
+# A file with no counterpart in the tree is NOT exempt. An earlier version did
+# `[ -f "${TREE}/${rel}" ] || continue`, which silently skipped every
+# bundle-only file and let four kinds of stale extra (a brand asset, an old
+# LICENSE, an old launcher, an arbitrary .txt) through with the gate printing
+# "every bundled file is byte-identical" — a false universal claim, independently
+# reproduced by cold review. Exactly one bundle-only path is legitimate: the root
+# SHA256SUMS, which the tree never has because it describes the bundle.
+FOREIGN=""
 STALE=""
 while IFS= read -r f; do
     rel="${f#"${BUNDLE}"/}"
-    [ "$rel" = "SHA256SUMS" ] && continue
-    [ -f "${TREE}/${rel}" ] || continue
+    if [ ! -f "${TREE}/${rel}" ]; then
+        [ "$rel" = "SHA256SUMS" ] || FOREIGN="${FOREIGN} ${rel}"
+        continue
+    fi
     bs="$(_sha256 "$f")" || { bad "could not hash bundle file: $rel"; continue; }
     ts="$(_sha256 "${TREE}/${rel}")" || { bad "could not hash tree file: $rel"; continue; }
     [ "$bs" = "$ts" ] || STALE="${STALE} ${rel}"
 done <<EOF
 $(find "$BUNDLE" -type f | LC_ALL=C sort)
 EOF
+if [ -n "$FOREIGN" ]; then
+    bad "bundle ships file(s) with no counterpart in the tree:${FOREIGN} — not a product of this tree"
+fi
 if [ -z "$STALE" ]; then
     ok "every bundled file is byte-identical to the tree's (no stale release copy)"
 else
@@ -287,12 +334,11 @@ SUMS="${BUNDLE}/SHA256SUMS"
 if [ ! -f "$SUMS" ]; then
     bad "no SHA256SUMS in the bundle — a download cannot be verified"
 else
-    # (1) every file in the bundle (except the manifest itself) is listed
     MISSING_FROM_MANIFEST=""
     while IFS= read -r f; do
         rel="${f#"${BUNDLE}"/}"
         [ "$rel" = "SHA256SUMS" ] && continue
-        if ! grep -q "  ${rel}\$" "$SUMS"; then
+        if ! manifest_lists "$SUMS" "$rel"; then
             MISSING_FROM_MANIFEST="${MISSING_FROM_MANIFEST} ${rel}"
         fi
     done <<EOF
@@ -311,6 +357,59 @@ EOF
         bad "SHA256SUMS does not verify inside the bundle:"
         ( cd "$BUNDLE" && _sha256_check SHA256SUMS 2>&1 | grep -v ': OK$' | sed 's/^/        /' ) >&2 || true
     fi
+fi
+
+# ── D. the manifest check must not treat a filename as a regex ────────────────
+# `manifest_lists` is the single point the completeness assertion depends on, so
+# exercise it with names that are legal on disk and hostile to a naive matcher.
+# A regex form reports the first two "omitted" while they are listed (a false
+# red), and an unanchored `grep -F` form accepts the third (a false green —
+# the dangerous direction, because it silently passes a manifest that omits a
+# real file). Mutation-tested: reverting to `grep -q "  ${rel}\$"` turns these red.
+_mf="$(mktemp)"
+printf '%s  %s\n' aaaa 'brack[1].png' > "$_mf"
+printf '%s  %s\n' bbbb 'star*.png'     >> "$_mf"
+printf '%s  %s\n' cccc 'ba.png'        >> "$_mf"
+_mf_ok=1
+manifest_lists "$_mf" 'brack[1].png' || _mf_ok=0
+manifest_lists "$_mf" 'star*.png'    || _mf_ok=0
+manifest_lists "$_mf" 'ba.png'       || _mf_ok=0
+if [ "$_mf_ok" -eq 1 ]; then
+    ok "control: a listed name with regex metacharacters is recognised as listed"
+else
+    bad "control: a listed name containing [ ] or * was reported OMITTED — the name is being used as a regex"
+fi
+if manifest_lists "$_mf" 'a.png'; then
+    bad "control: 'a.png' matched an entry for 'ba.png' — the comparison is not anchored"
+else
+    ok "control: a name that is a suffix of a listed name is NOT treated as listed"
+fi
+rm -f "$_mf"
+
+# ── E. the identity check actually rejects a foreign file (negative control) ──
+# Cold review found that the previous `[ -f "${TREE}/${rel}" ] || continue` made
+# the "every bundled file is byte-identical" assertion vacuous for any file the
+# tree did not have — four kinds of stale extra passed while the gate printed a
+# universal claim. This control pins the fix: a bundle carrying a file the tree
+# does not have, with a manifest that legitimately covers it, MUST go red/red
+# rather than green. Run against a disposable copy so the real bundle is untouched.
+#
+# The control re-invokes this script against a synthetic bundle, so it must not
+# re-enter itself: WB_NO_RECURSE marks the inner run.
+if [ "${WB_NO_RECURSE:-0}" != "1" ] && [ -d "$BUNDLE" ]; then
+    _ecopy="$(mktemp -d)"
+    cp -R "$BUNDLE"/. "$_ecopy"/
+    printf 'stale from a previous release\n' > "${_ecopy}/brand/assets/stale.png"
+    ( cd "$_ecopy" && { grep -v '  brand/assets/stale.png$' SHA256SUMS 2>/dev/null || true; } > .s && mv .s SHA256SUMS
+      printf '%s  %s\n' "$(_sha256 brand/assets/stale.png)" 'brand/assets/stale.png' >> SHA256SUMS )
+    if WB_NO_RECURSE=1 bash "$0" "$TREE" "$_ecopy" >"${_ecopy}.log" 2>&1; then
+        bad "control: the identity check PASSED a bundle carrying a file the tree does not have — it is vacuous for foreign files"
+    elif grep -q 'no counterpart in the tree' "${_ecopy}.log"; then
+        ok "control: the identity check REJECTS a bundle-only file the tree does not have"
+    else
+        bad "control: a foreign-file bundle was rejected, but not by the identity assertion: $(grep 'FAIL' "${_ecopy}.log" | head -1)"
+    fi
+    rm -rf "$_ecopy" "${_ecopy}.log"
 fi
 
 # ── report ──────────────────────────────────────────────────────────────────
