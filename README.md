@@ -99,6 +99,7 @@ vendor/upstream-install-and-test.sh   upstream's launcher, pinned
 scripts/upstream-launcher.sha256      its recorded sha256 (verified every run)
 pins.tsv                         every pinned upstream ref + commit (DATA)
 scripts/build-pinned-upstream.sh compose + verify + build the pinned upstream
+scripts/build-release-bundle.sh  assemble the PUBLISHED artifact (dist/)
 brand/active                     which descriptor is the default (DATA)
 brand/<id>.json + brand/assets/  the brand input set
 tests/shell/                     the gates (no network, no router, no Go)
@@ -112,7 +113,31 @@ Nothing here needs a router, a network, or a compiler:
 ```sh
 bash tests/shell/test-debrand-passthrough.sh    # no-brand path stays byte-identical
 bash tests/shell/test-licence-attribution.sh    # GPL-3.0 obligations are enforced
+bash tests/shell/test-release-bundle.sh         # the PUBLISHED bundle runs, branded
 ```
+
+### The release bundle is a build result, and it is gated
+
+The repository tree is not what a customer downloads. `dist/` is assembled from the
+tree by:
+
+```sh
+bash scripts/build-release-bundle.sh            # writes dist/, refuses stale merges
+```
+
+and asserted by `tests/shell/test-release-bundle.sh`, which runs **from inside the
+built bundle** and requires that `sh ./install.sh` resolves the shipped brand, that
+the launcher it executes is the pinned bytes, that `SHA256SUMS` covers every shipped
+file and verifies, and that the bundle's `install.sh` is **byte-identical** to the
+tree's.
+
+That gate exists because v0.1.1's published assets did none of it: they shipped a
+flat `upstream-launcher.sh` where `install.sh` resolves
+`vendor/upstream-install-and-test.sh`, carried no `brand/active`, and so a customer
+who unpacked the release and ran `sh ./install.sh` got a hard error — or, with the
+path patched by hand, an install that silently came out **de-branded**. Every tree
+gate stayed green throughout, because the tree has `vendor/` and `brand/`. See
+[docs/VALIDATION.md](docs/VALIDATION.md) §7.
 
 Rebuilding the pinned upstream — fetches the pins cold, re-checks that they are
 mutually independent, composes them, asserts the composed tree still carries every

@@ -236,3 +236,168 @@ Stated plainly, because these are the gaps a reviewer should not have to find:
 5. **Windows/macOS host behaviour.** Only Linux/amd64 was exercised. Upstream's
    launcher advertises both; the shell adds no platform logic, so the risk is
    upstream's, but it was not measured here.
+
+---
+
+## 7. The PUBLISHED bundle — a measured defect, and the gate that closes it
+
+**Measured 2026-12-11** against the release assets themselves
+(`gh release download v0.1.1 -R net4sats/installer`), not against the tree. This
+section exists because every gate above tests the *repository*, and the release is
+not the repository. Both defects below were invisible to all of them.
+
+### D1 — the bundle could not run from its own directory
+
+`install.sh` reads exactly two paths next to itself:
+
+```
+vendor/upstream-install-and-test.sh      the launcher it executes
+scripts/upstream-launcher.sha256         the digest it verifies that launcher against
+```
+
+The v0.1.1 assets shipped **neither**. They carried a flat `upstream-launcher.sh`
+and `upstream-launcher.sha256` — the right bytes under names `install.sh` never
+looks for. Observed, in a directory holding exactly the released files:
+
+```
+$ sh ./install.sh --print-launcher-path
+Built on TollGate — Copyright (C) the OpenTollGate contributors. GPL-3.0. See LICENSE and NOTICE.
+ERROR: pinned launcher missing: …/vendor/upstream-install-and-test.sh
+```
+
+So the published artifact could not start at all. The tree could: the tree has
+`vendor/`.
+
+### D2 — the bundle carried no brand input
+
+`brand/active` and the descriptor were absent from the assets. `brand_id()` reads
+`${BRAND_DIR}/active` when we have a repo on disk, and falls through to the `none`
+sentinel when it does not — so a customer running the release from disk would, even
+with D1 fixed by hand, get upstream's default naming. That is the exact failure the
+de-brand gate exists to prevent, one artifact over: the brand regressed to generic
+on the only copy anyone downloads, silently.
+
+### What changed
+
+- `scripts/build-release-bundle.sh` assembles `dist/` with the layout `install.sh`
+  actually resolves (`vendor/`, `scripts/`, `brand/`), copies the brand input
+  whole, writes `SHA256SUMS` last over every shipped file, refuses to merge into an
+  existing tree, and self-checks that the result runs and resolves the brand.
+- `tests/shell/test-release-bundle.sh` is the gate. It runs **from inside the built
+  bundle** and asserts layout, run, integrity and identity, with two negative
+  controls so a scan that cannot fail is not mistaken for a pass.
+- `.github/workflows/gates.yml` builds the bundle and runs the gate on every push,
+  so a published asset that regresses cannot do so behind a green tree.
+- `dist/` is gitignored: it is a build result. The tree stays the source of truth,
+  and the identity assertion (bundle `install.sh` byte-identical to the tree's) is
+  what makes a stale release impossible rather than merely unlikely.
+
+### Observed results
+
+RED, against a `dist/` reproducing the published v0.1.1 layout:
+
+```
+FAIL - bundle is missing vendor/upstream-install-and-test.sh — install.sh resolves this path at run time
+FAIL - bundle is missing scripts/upstream-launcher.sha256 — install.sh resolves this path at run time
+FAIL - bundle carries no brand/active — a release install would be DE-BRANDED
+FAIL - the bundle resolves the DE-BRANDED path — a customer install would be unbranded
+FAIL - the bundle's pin record carries no sha256
+FAIL - SHA256SUMS omits: upstream-launcher.sha256
+RESULT: FAIL — 6 assertion(s) failed
+```
+
+GREEN, after `scripts/build-release-bundle.sh`:
+
+```
+ok   - bundle ships a brand input (brand/active names 'net4sats')
+ok   - the bundled install.sh is byte-identical to the tree's (no stale release copy)
+ok   - sh ./install.sh resolves the shipped brand from inside the bundle
+ok   - the bundle's launcher is the pinned bytes (verified from inside the bundle)
+ok   - SHA256SUMS lists every file the bundle ships
+ok   - SHA256SUMS verifies clean inside the bundle
+RESULT: PASS — the published bundle runs from its own directory, branded, and verifies
+```
+
+Negative control, re-introducing the flat layout into a *built* bundle:
+
+```
+FAIL - bundle is missing vendor/upstream-install-and-test.sh — install.sh resolves this path at run time
+FAIL - the bundle's launcher path does not resolve to a file: …/ERROR: pinned launcher missing: …
+FAIL - SHA256SUMS omits: upstream-launcher2.sh
+FAIL - SHA256SUMS does not verify inside the bundle:
+RESULT: FAIL — 4 assertion(s) failed
+```
+
+### What this does NOT fix
+
+**No release was cut.** The gate makes the artifact correct and reproducible; cutting
+a tag and uploading `dist/` is a release action, and the published v0.1.1 assets are
+still the old, broken ones until one is cut. See `REPORT.md` §"not done".
+
+`dist/` is now gitignored, and `.gitignore` did not previously ignore it — the
+`dist/` directory present in earlier working trees was untracked build output, which
+is why it could drift six commits behind `main` without anything noticing.
+
+---
+
+## 8. Re-measured 2026-12-11 — the brand seam upstream merged is DEAD CODE
+
+§3 above records that `TOLLGATE_BRAND` is *forwarded and inert* at the pinned base
+pin. That is still true, and it is now **sharper than "not yet wired"**: the brand
+machinery was merged upstream on 2026-10-24 and **nothing calls it**.
+
+Measured on upstream `main` at `866608b` (a fresh `--depth 1` clone):
+
+| Identifier | Non-test callers |
+|---|---|
+| `SetBrandToken` | **0** (definition only) |
+| `brandTokenCommands` | **0** (definition only) |
+| `brandedDeviceIdentity` | **0** (definition only) |
+| `brandedHTML` | **0** (definition only) |
+| `--brand` flag registration | **none** — the string appears only in a comment |
+| `TOLLGATE_BRAND` env read | **none** — the string appears only in a comment |
+
+The comment at `internal/app/brand_assets.go:106` says *"`brandEnvValue` is set from
+the `--brand` flag or `TOLLGATE_BRAND` at startup"*. No flag is registered and no
+`os.Getenv("TOLLGATE_BRAND")` exists, so both halves of that sentence describe code
+that was never added. `SetBrandToken` has exactly one caller in the whole tree, and it
+is `brand_assets_test.go`.
+
+The pinned tree is weaker still: `grep -rn '/etc/tollgate/brand' --include=*.go`
+returns **nothing** at `879710e`, so the pinned installer neither reads nor writes the
+brand file.
+
+### The resulting chain, end to end
+
+```
+shell exports TOLLGATE_BRAND=<brand>
+      -> upstream installer binary reads no such variable        (measured: 0 reads)
+      -> /etc/tollgate/brand is never written                    (measured: 0 live writers)
+      -> module load_brand() finds no file, coerces to default    (by design: read-or-default)
+      -> router comes up with the DEFAULT naming
+```
+
+**Every other gate passes.** That is the exact silent under-branding the plan's MVP
+criterion #2 exists to make loud, and it is not fixed.
+
+### Consequence for this card's acceptance criteria
+
+The router read-back (`tollgate.brand == <brand>`, `<brand>-<code>`, `!<Brand>-<code>`,
+NDS `"<SSID> Portal"`) **cannot pass** by any change made in this repository. The brand
+has to be written on the router by something the deploy path calls. The three
+candidate writers, and why none is available today:
+
+1. **The installer binary** — needs the upstream wiring above (`--brand` flag ->
+   `brandTokenCommands` at the pre-package step). That is WP-A', an upstream change.
+2. **The module** — `load_brand()` is deliberately *read-or-default*, so it writes
+   nothing when no file exists. Changing that is an upstream contract change.
+3. **This shell** — writing the token file over SSH was considered and rejected in the
+   plan as the late-file/multi-writer hazard. It is still rejected: it cannot
+   retro-brand a router the module has already named, and on a redeploy it arrives
+   after `load_brand()`'s one-shot run.
+
+**Filing note.** This is the gap the plan records as "the hard gap (one real build
+item)" (§0.1) and it remains the single blocker between this shell and a branded
+router. It is an upstream work package, not a defect in this repository, and this
+repository must not paper over it with a local bypass.
+

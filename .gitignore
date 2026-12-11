@@ -3,6 +3,12 @@
 # scripts/build-pinned-upstream.sh.
 .build/
 
+# The release bundle. A BUILD RESULT, reproducible from the tree by
+# scripts/build-release-bundle.sh, and asserted by tests/shell/test-release-bundle.sh.
+# Never tracked: a committed artifact is one more thing that can go stale against
+# the tree, which is the defect this build step exists to remove.
+dist/
+
 # Operator-local overrides of which brand is active. brand/active itself IS
 # tracked (it is the shipped default); this is only for a local experiment.
 brand/active.local

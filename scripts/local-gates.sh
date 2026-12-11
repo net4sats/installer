@@ -7,7 +7,18 @@
 set -u
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
-rc_all=0
+# The release-bundle gate asserts a BUILT artifact, not the tree, so the bundle
+# has to exist first. Build it here as well as in CI so a local run and CI run the
+# same thing; a gate that silently skips locally is a gate nobody trusts.
+RC_BUILD=0
+if [ -e dist ]; then
+    printf '%-42s %s\n' "build-release-bundle.sh" "skipped (dist/ exists — remove it to rebuild)"
+else
+    bash scripts/build-release-bundle.sh >/dev/null 2>&1 || RC_BUILD=1
+    printf '%-42s rc=%-2s\n' "build-release-bundle.sh" "$RC_BUILD"
+fi
+
+rc_all=$RC_BUILD
 for t in tests/shell/test-*.sh; do
     log="$(mktemp)"
     bash "$t" > "$log" 2>&1

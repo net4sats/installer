@@ -35,6 +35,16 @@ jobs:
       - name: piped descriptor location is truthful (hermetic, no network)
         run: bash tests/shell/test-piped-descriptor.sh
 
+      - name: the release bundle is buildable and runs from its own directory
+        run: |
+          set -eu
+          # Build the artifact a customer downloads, then assert it against the
+          # same properties the tree gates assert. Without this the published
+          # assets can regress while every tree gate stays green — which is
+          # exactly how v0.1.1 shipped an install.sh that could not start.
+          bash scripts/build-release-bundle.sh
+          bash tests/shell/test-release-bundle.sh
+
       - name: shellcheck (advisory on style, fatal on error)
         run: |
           if command -v shellcheck >/dev/null 2>&1; then
