@@ -1177,7 +1177,7 @@ running the gate's own negative control against a mutant instead of reading it.
   operator call, and the card forbids pushing to `main`.
 - Penetration/hardware acceptance criteria are out of scope for this card as written.
 
-## 10. What a follow-up should do, in order
+## 11. What a follow-up should do, in order
 
 1. WP-A' (upstream brand wiring) — still the single blocker on the router read-back.
 2. Merge PR #20; cut v0.1.2 and verify the published assets run and resolve a brand.
@@ -1185,3 +1185,88 @@ running the gate's own negative control against a mutant instead of reading it.
    router**.
 4. A real Mac for the macOS leg.
 5. Guest portal (separate work package).
+
+---
+
+# 2026-12-11 — run 1547: the load-bearing criterion had no instrument
+
+**Card:** `t_wpb_shell` · **Branch:** `worker-base/WP-B-release-bundle` ·
+**Commit:** `b030f09` (pushed; remote ref observed equal to local HEAD) ·
+**PR:** https://github.com/net4sats/installer/pull/20
+
+Appended, not replacing. The sections above are dated records.
+
+## 0. In one line
+
+Five dispatches reported "all gates green" while the ONE criterion the card calls
+load-bearing — reading the brand back out of the router — had **no instrument in this
+repository at all**. This pass built it, gated it, falsified it, and re-measured the
+blocker per sub-assertion.
+
+## 1. The gap: `grep -l 'ssh\|uci -q get' scripts/*.sh tests/shell/*.sh` → nothing
+
+Every gate here tests a repository artifact: the wrapper's argv, the bundle's layout,
+the pin's digest. None can see a router. The brand is read-or-default, so an
+under-branded router deploys, boots and takes payments identically to a correct one and
+passes all thirteen. That is precisely what the card says makes the read-back
+load-bearing — and there was nothing to run.
+
+A missing gate is worse than a wrong gate: a wrong gate at least runs.
+
+## 2. What was built
+
+| File | What |
+|---|---|
+| `scripts/readback-router-branding.sh` | read-only read-back, `--ssh <host>` and `--from-fixture <dir>` over ONE assertion block |
+| `tests/shell/test-router-readback.sh` | 11 assertions; five fixtures that are wrong the five ways a deploy goes wrong |
+
+The two-reader design is deliberate: a fixture reader with its own weaker check would
+certify nothing, which is the defect class §10 of VALIDATION records five instances of.
+
+## 3. Falsified
+
+Disabling only the brand-record assertion in the tool:
+
+```
+FAIL - a HALF-branded router PASSED — the brand record is not actually being checked
+RESULT: FAIL — 3 assertion(s) failed   (rc=2)
+```
+
+Restored → rc=0. The `--ssh` branch (unreachable from a fixture) was exercised against
+a stub `ssh`+`uci`: branded router PASS rc=0; upstream-default router FAIL rc=2 with all
+four names named.
+
+## 4. Observed gate state (this pass)
+
+```
+13 gates, 140 assertions, 0 FAIL
+test-router-readback.sh                   rc=0  ok=11  FAIL=0   ← new
+test-debrand-passthrough.sh               rc=0  ok=24  FAIL=0
+install.sh sha256 ab869c39… == origin/main:install.sh            ← de-brand path untouched
+shellcheck --severity=error …             rc=0
+CI count assertion: 13 on disk, 9 in the iterating step, expected 9
+scripts/build-pinned-upstream.sh          exit 0 (3 pins composed, go build+test green,
+                                          all three launcher digests agree)
+```
+
+Also observed live in a clean `debian:stable-slim`: the documented piped one-liner
+returns `brand=net4sats`, rc=0.
+
+## 5. The blocker, narrowed (VALIDATION §11.5)
+
+`#170 eae34a3` (merged into upstream main 2026-11-02) made `deviceIdentityScript` read
+`/etc/tollgate/brand` and derive all three names. It is in no pin. But
+`uci set tollgate.brand` still has **0 hits** in both the installer pin and the module
+pin — so the card's `UCI tollgate.brand == net4sats` sub-assertion genuinely needs WP-A',
+while the other three names are reachable given a brand file present at first boot.
+
+The shell must not write that file (the plan's rejected ssh bridge: a late file cannot
+retro-brand and renames a router the installer just branded). Recorded, not worked
+around.
+
+## 6. Limits — unchanged
+
+No router, no deploy, no payment, no macOS host, no release cut. The stub proves the
+code path discriminates; it does not satisfy the hardware criterion. PR #20 remains
+OPEN and unmerged.
+

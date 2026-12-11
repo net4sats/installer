@@ -87,3 +87,46 @@ Branch:   worker-base/WP-B-installer-verify  (pushed, PR #9)
 - `scripts/local-gates.sh` — run ALL gates, exit non-zero on failure
 - `PROGRESS.md`, `REPORT.md` — this record
 - scratch (untracked, not delivered): `.wpb-*.sh`, `.commitmsg*.txt`, `.pr-body.md`
+
+---
+
+# 2026-12-11 — run 1547: the load-bearing criterion had no instrument
+
+Card: `t_wpb_shell`. Commit `b030f09` (pushed; remote ref observed == local HEAD).
+PR #20 OPEN.
+
+1. **GAP FOUND.** The card's load-bearing criterion — read the brand back FROM the
+   router — had no instrument anywhere in this repo (`grep -l 'ssh\|uci -q get'
+   scripts/*.sh tests/shell/*.sh` → nothing). Thirteen green gates test repository
+   artifacts only; none can see a router, and the brand is read-or-default, so an
+   under-branded router passes all of them. Five dispatches reported green without ever
+   evaluating the criterion they exist to serve.
+
+2. **BUILT.** `scripts/readback-router-branding.sh` (read-only; `--ssh <host>` and
+   `--from-fixture <dir>` over ONE assertion block) + `tests/shell/test-router-readback.sh`
+   (11 assertions over five fixtures: branded, unbranded, half-branded, three-names,
+   un-named). The half-branded fixture is the shape the pinned installer produces today.
+
+3. **FALSIFIED.** Disabling only the record assertion → gate FAIL rc=2
+   ("a HALF-branded router PASSED"); restored → rc=0. The `--ssh` branch, unreachable
+   from a fixture, was exercised against a stub ssh+uci both ways (PASS rc=0 branded;
+   FAIL rc=2 with all four names on the upstream default).
+
+4. **CARRIER RULE CAUGHT MY OWN FILES.** Both new files spelled the brand; fixed by
+   deriving it from `brand/active` (the documented pattern), not by exempting `tests/`.
+
+5. **OBSERVED.** 13/13 gates, 140 assertions, 0 FAIL; shellcheck --severity=error clean;
+   CI count assertion holds (13 on disk / 9 iterating / expected 9); build-pinned-upstream
+   exit 0; `install.sh` sha256 `ab869c39…` identical to `origin/main`. Live piped
+   one-liner in a clean debian:stable-slim → `brand=net4sats`, rc=0.
+
+6. **BLOCKER NARROWED.** §8's "callable-but-uncalled" is right for
+   `SetBrandToken`/`brandTokenCommands`, but the router-side read of
+   `/etc/tollgate/brand` landed as #170 (`eae34a3`, upstream main 2026-11-02) and is in
+   no pin. `uci set tollgate.brand` is still 0 hits in both pins, so the card's UCI-record
+   sub-assertion needs WP-A'; the other three names are reachable given a brand file at
+   first boot. The shell must not write it (rejected ssh bridge). Recorded in VALIDATION §11.5.
+
+7. **NOT CLAIMED.** No router, no deploy, no payment, no macOS host, no release cut. The
+   stub proves the code path; it does not satisfy the hardware criterion.
+
