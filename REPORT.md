@@ -992,3 +992,196 @@ De-brand unchanged: `install.sh` hashes `ab869c39…`, identical to `origin/main
   myself to confirm them rather than take its word. Say so if this matters for the
   PR record: the review is *evidenced by reproduced measurement*, not by a signed
   report.
+
+---
+
+# 2026-12-11 — run 1546: four gate defects, one of which was corrupting the tree
+
+**Card:** `t_wpb_shell` · **Branch:** `worker-base/WP-B-release-bundle` ·
+**PR:** https://github.com/net4sats/installer/pull/20
+
+Appended rather than replacing. The sections above are dated records; rewriting them
+would destroy the evidence that these gates were green while being wrong.
+
+## 0. What this pass changed, in one line
+
+`install.sh` was already correct. **Four of the gates that claim to prove it were
+not.** All four are fixed, each with a RED observed first; CI now runs all 12 gates
+instead of 4; the de-brand invariant is untouched (`install.sh` byte-identical to
+`main`).
+
+## 1. The dispatch premise is still stale
+
+The card says *"Create `net4sats/installer` (the repo does not exist — 404)"*. It was
+created 2026-10-16T21:03Z. Re-measured from the API this run. Fourth dispatch against
+a repo that already exists.
+
+## 2. Defect A — the macOS gate certified a failed install
+
+The card names "installs on a clean macOS" as an acceptance criterion. That criterion
+rests on `tests/shell/test-macos-shasum.sh`, whose success assertion was
+
+```sh
+OUT="$(… bash ./install.sh --print-launcher-path 2>&1 || true)"
+if printf '%s' "$OUT" | grep -q 'vendor/upstream-install-and-test.sh'; then ok …
+```
+
+`install.sh`'s **failure** messages name that same path, and `|| true` erased the exit
+status. So the assertion matches a failed install.
+
+Measured: `_sha256()` pinned back to coreutils `sha256sum` only — the exact pre-fix
+defect the gate exists to catch — in a scratch copy, unmodified gate run against it:
+
+```
+ok   - verification succeeds without sha256sum (fallback engaged)
+pass=2 fail=0   GATE_RC=0
+```
+
+while the mutated wrapper actually printed `ERROR: sha256 tool produced an empty
+digest for …` and exited 1.
+
+Worse, the gate's own `shasum` on a host without one was broken twice over:
+`printf 'exec %s' "$real_shasum"` referenced the **wrong variable** (so `exec` got an
+empty command), and even corrected, `exec sha256sum "$@"` cannot emulate
+`shasum -a 256` because coreutils rejects `-a`:
+
+```
+$ …/shasum -a 256 pr
+…/sha256sum: invalid option -- 'a'
+```
+
+So on exactly the hosts the blind assertion was hiding, the gate tested nothing.
+
+## 3. Defect B — the release gate wrote poison files into the tracked tree
+
+`stage_tree()` copied the tree with `tar -cf - | tar -xf`. `tar` **preserves symlinks**.
+When `$TREE` is built of symlinks, the staged `brand/` is a link back to the real one,
+so the gate's negative controls' `printf 'x' > …/brand/assets/<poison>` wrote **into the
+repository**. Observed: two files appeared in the tracked tree —
+
+```
+brand/assets/gam<newline>ma.png
+brand/assets/back\slash.png
+```
+
+— left behind after a run that printed PASS. The next `git add -A` would ship names
+that `SHA256SUMS` cannot represent.
+
+Fixed: stage a real copy (`cp -p` per file, `cp -Rp <dir>/.` per directory) and assert
+the property — the staged tree must contain no symlink back to `$TREE`, and a file
+written into the staged `brand/assets` must not appear in `$TREE`. Both controls
+falsified by restoring the `tar` pipeline:
+
+```
+FAIL - control: the staged tree carries symlink(s) back into $TREE: brand vendor
+FAIL - control: a file written to the staged brand/assets appeared in $TREE
+```
+
+## 4. Defect C — the de-brand gate asserted a copy of the argv, not the argv
+
+The gate single out by the card (STEP 4). Its argv assertions all read
+`install.sh --print-command`, a **separate branch** from the line that actually runs.
+Appending `--brand "$BRAND"` to the real exec line only left the gate at `rc=0` with
+`ok - the forwarded argv carries no --brand token`, while executing the wrapper gave
+
+```
+$ ./install.sh 192.168.1.1 pw ln@x
+  argv[0]=192.168.1.1   argv[1]=pw   argv[2]=ln@x   argv[3]=--brand   argv[4]=net4sats
+```
+
+— the exact hazard the file's own header describes (upstream's `*) POSITIONAL+=("$1")`).
+Closed by asserting the exec lines directly (`$ARGS` and nothing after it, plus
+`TOLLGATE_BRAND=` in the environment). Falsified with the same mutation:
+
+```
+FAIL - the exec path forwards more than $ARGS (brand would reach the launcher):
+       TOLLGATE_BRAND="$BRAND" eval "exec bash \"$LAUNCHER\" $ARGS --brand \"$BRAND\""
+```
+
+`install.sh` was not changed. The gate was less correct than the code it guarded, and
+green about it.
+
+## 5. Defect D — CI ran 4 gates of 12
+
+`.github/workflows/gates.yml` hardcoded four invocations. Eight never ran in CI on this
+branch — including the macOS gate (defect A) and `test-posix-invocation.sh` (the
+documented one-liner under `sh`/`bash`/`dash`). The workflow now iterates
+`tests/shell/test-*.sh` and **asserts how many it executed**, so a new gate cannot be
+silently unwired:
+
+```
+gates on disk: 12   executed in this step: 8   failed: 0
+```
+
+`N4S_REPO_URL=file://${{ github.workspace }}` makes the piped-shape gate test the tree
+under CI rather than fetching `main`. The only network gate runs last.
+
+## 6. De-brand invariant, proven unchanged
+
+```
+$ git diff origin/main -- install.sh          # (empty)
+ab869c393f806371d98f687fc5de126a785c315538d35488a9da96ad5f634606  install.sh
+ab869c393f806371d98f687fc5de126a785c315538d35488a9da96ad5f634606  (origin/main:install.sh)
+```
+
+`brand/`, `vendor/`, `pins.tsv`, `scripts/upstream-launcher.sha256` untouched. No pin
+moved; no tag force-pushed or retargeted. `test-debrand-passthrough.sh` is now 24
+assertions (was 22) — the two new ones are the exec-path checks in §4.
+
+## 7. Full gate run, observed this pass
+
+```
+build-release-bundle.sh                    rc=0
+test-busybox-tr.sh                         rc=0  ok=1   FAIL=0
+test-debrand-passthrough.sh                rc=0  ok=24  FAIL=0
+test-documented-urls-resolve.sh            rc=0  ok=4   FAIL=0
+test-landing-page.sh                       rc=0  ok=8   FAIL=0
+test-licence-attribution.sh                rc=0  ok=22  FAIL=0
+test-macos-shasum.sh                       rc=0  ok=8   FAIL=0
+test-piped-brand.sh                        rc=0  ok=1   FAIL=0
+test-piped-descriptor.sh                   rc=0  ok=6   FAIL=0
+test-portal-feature-guard.sh               rc=0  ok=10  FAIL=0
+test-portal-skin-contract.sh               rc=0  ok=9   FAIL=0
+test-posix-invocation.sh                   rc=0  ok=8   FAIL=0
+test-release-bundle.sh                     rc=0  ok=28  FAIL=0
+                                           129 assertions, 0 FAIL
+shellcheck --severity=error …              rc=0
+```
+
+Also exercised this pass, outside the suite: the rebuilt `dist/` bundle verified with an
+independent `sha256sum -c` (all entries OK), and a live piped install of the real
+`main` one-liner in a clean `debian:stable-slim` container resolved
+`brand=net4sats descriptor=https://raw.githubusercontent.com/net4sats/installer/main/brand/net4sats.json`, rc=0.
+
+## 8. The pattern, now five instances
+
+Every defect this file records is the same class: **an assertion that cannot fail.**
+Four rounds of cold review found four; this pass found four more, two of them by
+running the gate's own negative control against a mutant instead of reading it.
+
+| Instance | Assertion looked like | What it actually accepted |
+|---|---|---|
+| backslash refusal | builder refuses | shared poisoned tree; message matched both poisons |
+| byte-identity claim | every file identical | loop had skipped the foreign file |
+| manifest completeness | control checked it | control re-implemented the check |
+| macOS fallback | output mentions launcher | **a failed install; and a broken shim** |
+| de-brand argv | `--print-command` shows no brand | **the real exec line did carry it** |
+
+## 9. Limits — unchanged, stated plainly
+
+- **No macOS host.** The ladder and its failure modes are gated. Still not a Mac run.
+- **No router, no deploy, no payment.** The card's router read-back cannot pass by any
+  change in this repository: the brand seam is callable-but-uncalled at the pinned base
+  (§6 of the 2026-12-11 run-1545 section above). It needs WP-A'.
+- **No release cut.** v0.1.1's published assets remain the stale ones. That is an
+  operator call, and the card forbids pushing to `main`.
+- Penetration/hardware acceptance criteria are out of scope for this card as written.
+
+## 10. What a follow-up should do, in order
+
+1. WP-A' (upstream brand wiring) — still the single blocker on the router read-back.
+2. Merge PR #20; cut v0.1.2 and verify the published assets run and resolve a brand.
+3. Hardware: deploy a vanilla OpenWrt router, read back UCI/hostname/SSID/NDS **from the
+   router**.
+4. A real Mac for the macOS leg.
+5. Guest portal (separate work package).

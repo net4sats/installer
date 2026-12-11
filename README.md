@@ -111,10 +111,29 @@ docs/                            PINS, BRAND, VALIDATION, ARCHITECTURE
 Nothing here needs a router, a network, or a compiler:
 
 ```sh
-bash tests/shell/test-debrand-passthrough.sh    # no-brand path stays byte-identical
-bash tests/shell/test-licence-attribution.sh    # GPL-3.0 obligations are enforced
-bash tests/shell/test-release-bundle.sh         # the PUBLISHED bundle runs, branded
+bash scripts/local-gates.sh                     # build the bundle, then run EVERY gate
 ```
+
+or one at a time:
+
+```sh
+bash tests/shell/test-debrand-passthrough.sh    # no-brand path stays byte-identical
+bash tests/shell/test-macos-shasum.sh           # the digest ladder works without sha256sum
+bash tests/shell/test-posix-invocation.sh       # the documented one-liner under sh/bash/dash
+bash tests/shell/test-release-bundle.sh         # the PUBLISHED bundle runs, branded
+bash tests/shell/test-licence-attribution.sh    # GPL-3.0 obligations are enforced
+```
+
+CI runs all of them. The workflow iterates `tests/shell/test-*.sh` and asserts how many
+it executed, because eight of the twelve gates were, at one point, not wired into CI at
+all — including the macOS one. A gate that does not run is a gate nobody trusts.
+
+Every gate in this repository has been falsified at least once: each negative control
+is a mutation that makes it go RED, and each such claim in
+[docs/VALIDATION.md](docs/VALIDATION.md) names the mutation that was applied. A control
+that only re-implements the detector, or greps source text instead of running the code,
+can certify dead code — that has happened four times here, and once a test wrote its
+poison filenames into the tracked tree through a symlink while reporting PASS.
 
 ### The release bundle is a build result, and it is gated
 

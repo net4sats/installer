@@ -517,9 +517,256 @@ the test harness. It now rebuilds unconditionally.
 (The counts in an earlier draft — "13/13", "20 ok" — were ambiguous and stale. The
 runner prints one line per build plus one per test script: 13 lines, 12 of them
 test scripts. `test-release-bundle.sh` was 20 assertions when §9 was first written,
-22 after the identity hardening, 24 after the per-step `stage_tree()` fix.)
+22 after the identity hardening, 24 after the per-step `stage_tree()` fix, and 28
+after §10.4's staging-isolation controls.)
+
+> **Superseded, not rewritten:** the counts above are the state at the time of that
+> pass. Three gates were found to be certifying the opposite of the truth afterwards —
+> see §10, which is the current state.
 
 ### 9.7 What this still does NOT do
 
 No release was cut (§7 stands). No router was touched. The router read-back is still
 blocked by §8, which is an upstream work package.
+## 10. 2026-12-11 (run after 1545) — three gates that certified the opposite of the truth
+
+This pass found no defect in `install.sh`. It found three defects in the **gates** —
+one of which was actively corrupting the tracked tree while reporting PASS — and one
+in the CI wiring, which ran only 4 of the 12 gates. `install.sh`, `vendor/`, `brand/`
+and `pins.tsv` are untouched; the de-brand invariant is unchanged (see §10.6).
+
+The card names the macOS one-liner as an acceptance criterion. That criterion rests
+entirely on `tests/shell/test-macos-shasum.sh`, and this pass measured that gate
+reporting success for an install that exited 1.
+
+### 10.1 `test-macos-shasum.sh` passed a wrapper that had failed
+
+The success assertion was:
+
+```sh
+OUT="$(cd . && PATH="$SANDBOX" bash ./install.sh --print-launcher-path 2>&1 || true)"
+if printf '%s' "$OUT" | grep -q 'vendor/upstream-install-and-test.sh'; then
+    ok "verification succeeds without sha256sum (fallback engaged)"
+```
+
+`install.sh`'s own **failure** messages name that path — `pinned launcher missing:
+<path>`, `empty digest for <path>`. So the assertion matches a failed install. The
+`|| true` had already erased the exit status, and stdout and stderr were merged into
+the same string, so there was nothing left that could distinguish success.
+
+Measured, not reasoned. `_sha256()` was pinned back to coreutils `sha256sum` only —
+the exact pre-fix defect this file exists to catch — in a scratch copy, and the
+unmodified gate was run against it:
+
+```
+ok   - sandbox hides sha256sum (macOS-like PATH)
+ok   - verification succeeds without sha256sum (fallback engaged)
+pass=2 fail=0        GATE_RC=0
+
+…while the mutated wrapper really did:
+ERROR: sha256 tool produced an empty digest for …/vendor/upstream-install-and-test.sh
+rc=1
+```
+
+### 10.2 …and its own sandbox `shasum` was broken, twice over
+
+The gate builds a macOS-shaped PATH with `shasum` but no `sha256sum`. On a host that
+has no `shasum` (any minimal Linux container) it fell into an emulation branch:
+
+```sh
+real_sum="$(command -v sha256sum)"                                  # defined
+printf '#!/bin/sh\nexec %s "$@"\n' "$real_shasum" > …/shasum        # but $real_shasum used
+```
+
+Two independent faults: the **wrong variable** (so `exec` got an empty command), and
+even with a correct path, `exec sha256sum "$@"` cannot stand in for `shasum -a 256`
+because coreutils rejects `-a`:
+
+```
+$ …/shasum -a 256 pr
+…/sha256sum: invalid option -- 'a'
+```
+
+So on exactly the hosts §10.1's blind assertion was hiding, the sandbox `shasum` never
+worked — the gate tested nothing and said PASS. Both faults are the same class as the
+three defects already recorded in REPORT.md: a control that cannot fail.
+
+### 10.3 The fix, and the controls that make it falsifiable
+
+`tests/shell/test-macos-shasum.sh` was rewritten so that
+
+* success is asserted by **exit status 0 and stdout exactly equal to the launcher
+  path** — not by a substring of merged output;
+* the sandbox `shasum` is asserted to **produce a 64-hex digest** before anything
+  relies on it, which is what fails loudly if the shim is wrong again;
+* the shim emulates the call shape (`[ "$1" = -a ] && shift 2`), and is built from
+  the right variable;
+* both digest shapes are exercised where the host can build them and reported as
+  `SKIP` (never `ok`) where it cannot, with an explicit failure if **no** positive
+  shape could be built at all — a run that asserts nothing must not report success;
+* five assertions became eight, including two mutants: the `sha256sum`-only wrapper
+  must be **rejected**, and a wrapper that **exits 1 while naming the launcher path**
+  must be rejected. The second mutant is the falsification of the old assertion.
+
+```
+ok   - macOS-shape sandbox hides sha256sum
+ok   - container-shape sandbox hides sha256sum
+ok   - the macOS sandbox's shasum really produces a sha256 digest (25be3235…)
+ok   - macOS shape (shasum only): verification succeeds without sha256sum
+ok   - container shape (openssl only): verification succeeds without sha256sum
+ok   - no digest tool at all: refuses to run and says why (rc=1)
+ok   - control: a sha256sum-only wrapper is REJECTED on the macOS shape
+ok   - control: a wrapper that fails while naming the launcher path is REJECTED
+pass=8 skip=0 fail=0
+```
+
+The shasum-less-host branch was then exercised end to end by running the gate under
+an outer PATH containing `sha256sum` but no `shasum`: `pass=7 skip=1 fail=0`, rc=0 —
+the fallback engages and the macOS shape is real. Before the fix that same run was
+`pass=5 fail=3`, rc=1.
+
+The honest limit is unchanged and is now stated in the gate itself: this is still not
+a run on a Mac. `shasum` on a real macOS is perl's, and the container shape proves
+`openssl dgst` works. The gate proves the **ladder and the failure modes**; it does
+not prove a Mac.
+
+### 10.4 `test-release-bundle.sh` wrote poison files into the tracked tree
+
+The staging helper built its scratch trees with
+
+```sh
+( cd "$TREE" && tar -cf - … brand … ) | tar -xf - -C "$1"
+```
+
+`tar` **preserves symlinks**. When `$TREE` is a tree made of symlinks (an operator
+scratch tree, or any probe built that way), the staged `brand/` is a link back to the
+real `brand/`, so the negative controls' `printf 'x' > …/brand/assets/<poison>` wrote
+**into the repository**. Observed directly: two files appeared in the tracked tree —
+
+```
+brand/assets/gam<newline>ma.png
+brand/assets/back\slash.png
+```
+
+— left there after a gate run that reported PASS. A test that corrupts the source
+tree it is validating is worse than no test: the next `git add -A` ships the poison,
+and `SHA256SUMS` cannot represent either name.
+
+Fixed by staging a **real copy** (`cp -p` per file, `cp -Rp <dir>/.` per directory, so
+a symlinked source is dereferenced once) and by asserting the property afterwards:
+the staged tree must contain no symlink back to `$TREE`, and a file written into the
+staged `brand/assets` must not appear in `$TREE`. Both controls were falsified by
+restoring the `tar` pipeline in a scratch copy of the gate:
+
+```
+FAIL - control: the staged tree carries symlink(s) back into $TREE: brand vendor — poison writes would corrupt the tracked tree
+FAIL - control: a file written to the staged brand/assets appeared in $TREE — staging aliases the real tree
+```
+
+With the real staging restored: `test-release-bundle.sh rc=0 ok=28 FAIL=0`, and the
+real `brand/assets` is unchanged at four entries.
+
+### 10.5 CI ran 4 gates of 12
+
+`.github/workflows/gates.yml` hardcoded four invocations. Eight gates — including
+`test-macos-shasum.sh`, `test-posix-invocation.sh` (the documented one-liner under
+`sh`/`bash`/`dash`, piped) and both portal gates — had never run in CI on this branch.
+The macOS criterion in the card was therefore backed by a gate CI did not run, and
+that gate was itself broken (§10.1).
+
+The workflow now iterates `tests/shell/test-*.sh` and asserts how many it executed, so
+a newly added gate cannot be silently unwired:
+
+```
+gates on disk: 12   executed in this step: 8   failed: 0
+```
+
+`test-posix-invocation.sh` is given `N4S_REPO_URL=file://${{ github.workspace }}` so it
+tests the tree under CI instead of fetching `main`. `test-documented-urls-resolve.sh`
+is the only network gate and runs last, so reachability cannot mask a code failure.
+
+### 10.6 De-brand invariant unchanged
+
+`install.sh` is not in the branch diff and hashes identically to `main`;
+`vendor/`, `brand/`, `pins.tsv` and `scripts/upstream-launcher.sha256` are untouched by
+this pass:
+
+```
+$ git diff origin/main -- install.sh          # (empty)
+ab869c393f806371d98f687fc5de126a785c315538d35488a9da96ad5f634606  install.sh
+ab869c393f806371d98f687fc5de126a785c315538d35488a9da96ad5f634606  (origin/main:install.sh)
+```
+
+`test-debrand-passthrough.sh` remains green at 22 assertions, unchanged.
+
+### 10.7 Full gate run, observed this pass
+
+```
+build-release-bundle.sh                    rc=0
+test-busybox-tr.sh                         rc=0  ok=1   FAIL=0
+test-debrand-passthrough.sh                rc=0  ok=22  FAIL=0
+test-documented-urls-resolve.sh            rc=0  ok=4   FAIL=0
+test-landing-page.sh                       rc=0  ok=8   FAIL=0
+test-licence-attribution.sh                rc=0  ok=22  FAIL=0
+test-macos-shasum.sh                       rc=0  ok=8   FAIL=0
+test-piped-brand.sh                        rc=0  ok=1   FAIL=0
+test-piped-descriptor.sh                   rc=0  ok=6   FAIL=0
+test-portal-feature-guard.sh               rc=0  ok=10  FAIL=0
+test-portal-skin-contract.sh               rc=0  ok=9   FAIL=0
+test-posix-invocation.sh                   rc=0  ok=8   FAIL=0
+test-release-bundle.sh                     rc=0  ok=28  FAIL=0
+shellcheck --severity=error …              rc=0
+```
+
+### 10.8 Still not verified — unchanged, stated plainly
+
+- **No macOS host.** The ladder and the failure modes are gated; no Mac was run.
+- **No router, no deploy, no payment.** The router read-back remains blocked upstream
+  (§8): the brand seam is callable-but-uncalled at the pinned base.
+- **No release cut.** v0.1.1's published assets are still the stale ones.
+### 10.9 A fourth gate defect: `test-debrand-passthrough.sh` asserted a copy of the argv, not the argv
+
+The de-brand gate is the one the card singles out (STEP 4). Its argv assertions all
+go through `install.sh --print-command`, which is a **separate rendering branch** of
+the wrapper:
+
+```sh
+cmd)  verify_launcher
+      printf 'bash\n%s\n' "$LAUNCHER"
+      eval "for a in $ARGS; do printf '%s\\n' \"\$a\"; done"
+      exit 0 ;;
+...
+TOLLGATE_BRAND="$BRAND" eval "exec bash \"$LAUNCHER\" $ARGS"   # the line that RUNS
+```
+
+Measured: appending `--brand "$BRAND"` to the **real exec line only** (leaving
+`$ARGS` and the whole `--print-command` path untouched) left the gate at `rc=0` with
+`ok - the forwarded argv carries no --brand token`, while executing the wrapper gave
+
+```
+$ ./install.sh 192.168.1.1 pw ln@x
+launcher argv:
+  argv[0]=192.168.1.1
+  argv[1]=pw
+  argv[2]=ln@x
+  argv[3]=--brand
+  argv[4]=net4sats
+```
+
+That is precisely the hazard the gate's own header describes — upstream's loop ends
+in `*) POSITIONAL+=("$1")`, so the first unrecognised token is taken as a positional.
+The brand would arrive in the launcher's argv on the one path a customer uses, and
+every existing assertion stayed green.
+
+Closed by asserting the exec lines directly: each `eval "exec bash …"` invocation must
+forward exactly `$ARGS`, and the branded one must carry `TOLLGATE_BRAND=` in the
+environment. Falsified with the same mutation:
+
+```
+FAIL - the exec path forwards more than $ARGS (brand would reach the launcher):
+       TOLLGATE_BRAND="$BRAND" eval "exec bash \"$LAUNCHER\" $ARGS --brand \"$BRAND\""
+```
+
+Gate now 24 assertions, rc=0. `install.sh` is unchanged by this — the assertion was
+wrong, not the wrapper — which is the point: **a gate can be less correct than the code
+it guards, and stay green about it.**
